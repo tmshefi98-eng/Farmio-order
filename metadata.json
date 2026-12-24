@@ -1,0 +1,8 @@
+{
+  "name": "Remix Remix Daily Veg Orders",
+  "description": "Fast, touch-friendly daily vegetable order list with saved produce catalog, camera slip attachments, cost tracking, and order history.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
