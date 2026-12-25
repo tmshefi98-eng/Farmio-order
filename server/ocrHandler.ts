@@ -1,10 +1,12 @@
+import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
-import { matchVegetableToCatalog } from '../src/utils/vegMatcher';
+import { matchVegetableToCatalog } from '../src/utils/vegMatcher.ts';
 
 export interface OcrRequestPayload {
   imageBase64?: string;
   mimeType?: string;
   shopName?: string;
+  imageHash?: string;
   knownVegetables?: Array<{
     id?: string;
     name: string;
@@ -29,13 +31,115 @@ export interface OcrExtractedItem {
   reviewReason?: string;
 }
 
+export interface OcrMetrics {
+  model: string;
+  aiMs: number;
+  serverMs: number;
+  imageBytes: number;
+  cached: boolean;
+  deduplicated: boolean;
+}
+
 export interface OcrResult {
   detectedLanguage: 'ml' | 'en' | 'mixed';
   rawText: string;
   items: OcrExtractedItem[];
+  metrics: OcrMetrics;
 }
 
-const VALID_CONFIDENCE = new Set(['high', 'medium', 'low']);
+const OCR_MODEL = 'gemini-3.5-flash-lite';
+const AI_TIMEOUT_MS = 20_000;
+const CACHE_TTL_MS = 30 * 60_000;
+const CACHE_MAX_ENTRIES = 40;
+
+const COMPACT_SYSTEM_INSTRUCTION = `Extract every vegetable order line from handwritten Malayalam, English, or Manglish slips.
+Never guess unclear fields: use "" for illegible name, "UNCLEAR" for unclear qty, "UNCLEAR" for missing/ambiguous unit.
+Units: Box (box/bx/crate/പെട്ടി/ബോക്സ്), KG (kg/kilo/കിലോ; convert grams e.g. 500g->"0.5" KG), PCS (pcs/no/bundle/എണ്ണം/പീസ്/കെട്ട്), or UNCLEAR.
+Ignore crossed-out lines. Return English name in n (or original if unsure), Malayalam in m if present, qty string in q, unit in u, exact snippet in r, confidence c (0=high,1=med,2=low).`;
+
+const COMPACT_RESPONSE_SCHEMA = {
+  type: 'object',
+  properties: {
+    l: { type: 'string', enum: ['ml', 'en', 'mixed'] },
+    i: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          n: { type: 'string' },
+          m: { type: 'string' },
+          q: { type: 'string' },
+          u: { type: 'string', enum: ['Box', 'KG', 'PCS', 'UNCLEAR'] },
+          r: { type: 'string' },
+          c: { type: 'integer' },
+        },
+        required: ['n', 'q', 'u', 'c'],
+      },
+    },
+  },
+  required: ['l', 'i'],
+};
+
+interface CompactRawExtraction {
+  detectedLanguage: 'ml' | 'en' | 'mixed';
+  rawItems: Array<{
+    n: string;
+    m?: string;
+    q: string;
+    u: string;
+    r?: string;
+    c: number;
+  }>;
+  aiMs: number;
+  model: string;
+}
+
+interface CacheEntry {
+  extraction: CompactRawExtraction;
+  expiresAt: number;
+}
+
+// Reuse a single SDK client instance so TLS/HTTP keep-alive connections stay warm.
+let cachedApiKey = '';
+let cachedClient: GoogleGenAI | null = null;
+
+function getGeminiClient(apiKey: string): GoogleGenAI {
+  if (!cachedClient || cachedApiKey !== apiKey) {
+    cachedApiKey = apiKey;
+    cachedClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: { 'User-Agent': 'aistudio-build' },
+        timeout: AI_TIMEOUT_MS,
+      },
+    });
+  }
+  return cachedClient;
+}
+
+const ocrCache = new Map<string, CacheEntry>();
+const inFlightRequests = new Map<string, Promise<CompactRawExtraction>>();
+
+function getCachedExtraction(hash: string): CompactRawExtraction | null {
+  const entry = ocrCache.get(hash);
+  if (!entry) return null;
+  if (entry.expiresAt < Date.now()) {
+    ocrCache.delete(hash);
+    return null;
+  }
+  // Refresh LRU recency
+  ocrCache.delete(hash);
+  ocrCache.set(hash, entry);
+  return entry.extraction;
+}
+
+function setCachedExtraction(hash: string, extraction: CompactRawExtraction): void {
+  if (ocrCache.size >= CACHE_MAX_ENTRIES) {
+    const oldestKey = ocrCache.keys().next().value;
+    if (oldestKey) ocrCache.delete(oldestKey);
+  }
+  ocrCache.set(hash, { extraction, expiresAt: Date.now() + CACHE_TTL_MS });
+}
 
 function normalizeUnitToken(raw: unknown): 'Box' | 'KG' | 'PCS' | null {
   if (raw === null || raw === undefined) return null;
@@ -94,9 +198,177 @@ function parseHandwrittenQuantity(raw: unknown): number | null {
   return Number.isFinite(parsed) && parsed > 0 ? Number(parsed.toFixed(2)) : null;
 }
 
+function mapConfidence(code: number): 'high' | 'medium' | 'low' {
+  if (code <= 0) return 'high';
+  if (code === 1) return 'medium';
+  return 'low';
+}
+
+function buildResultFromExtraction(
+  extraction: CompactRawExtraction,
+  catalog: Array<{ id?: string; name: string; malayalamName?: string; defaultUnit?: string }>,
+  metrics: OcrMetrics
+): OcrResult {
+  const rawSnippets: string[] = [];
+  const items: OcrExtractedItem[] = extraction.rawItems.map((raw): OcrExtractedItem => {
+    const extractedVeg = raw.n.trim();
+    const extractedMl = raw.m?.trim() || undefined;
+    const originalText = raw.r?.trim() || undefined;
+    if (originalText) rawSnippets.push(originalText);
+
+    // Match against the user's real FARMIO vegetable catalog locally (<1 ms)
+    const match = matchVegetableToCatalog(
+      extractedVeg || originalText || '',
+      extractedMl,
+      catalog
+    );
+
+    const finalVeg = match.matched ? match.matched.name : extractedVeg;
+    const finalMl = match.matched?.malayalamName || extractedMl;
+
+    const quantity = parseHandwrittenQuantity(raw.q);
+    const unit = normalizeUnitToken(raw.u);
+
+    let confidence = mapConfidence(raw.c);
+    const nameUnclear = !finalVeg;
+    const quantityUnclear = quantity === null;
+    const unitUnclear = unit === null;
+
+    if (nameUnclear || quantityUnclear) {
+      confidence = 'low';
+    } else if (unitUnclear && confidence === 'high') {
+      confidence = 'medium';
+    }
+
+    const reasons: string[] = [];
+    if (nameUnclear) reasons.push('Vegetable name unclear');
+    if (quantityUnclear) reasons.push('Quantity unclear — enter manually');
+    if (unitUnclear) reasons.push('Unit missing — select Box, KG, or PCS');
+    if (!match.matched && finalVeg) reasons.push('Not in FARMIO catalog yet — verify spelling');
+
+    const needsReview =
+      nameUnclear ||
+      quantityUnclear ||
+      unitUnclear ||
+      confidence === 'low' ||
+      match.matchType === 'fuzzy';
+
+    return {
+      vegetable: finalVeg,
+      malayalamName: finalMl,
+      quantity,
+      unit,
+      confidence,
+      originalText,
+      matchedFromCatalog: Boolean(match.matched),
+      matchType: match.matchType,
+      nameUnclear,
+      quantityUnclear,
+      unitUnclear,
+      needsReview,
+      reviewReason: reasons.length > 0 ? reasons.join(' · ') : undefined,
+    };
+  });
+
+  return {
+    detectedLanguage: extraction.detectedLanguage,
+    rawText: rawSnippets.join('\n'),
+    items,
+    metrics,
+  };
+}
+
+class OcrTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'OcrTimeoutError';
+  }
+}
+
+async function callGeminiVision(
+  apiKey: string,
+  mimeType: string,
+  base64: string
+): Promise<CompactRawExtraction> {
+  const ai = getGeminiClient(apiKey);
+  const tAiStart = performance.now();
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new OcrTimeoutError('OCR timed out after 20 seconds. Try a closer or clearer photo.'));
+    }, AI_TIMEOUT_MS);
+  });
+
+  try {
+    const interaction = await Promise.race([
+      ai.interactions.create({
+        model: OCR_MODEL,
+        system_instruction: COMPACT_SYSTEM_INSTRUCTION,
+        input: [
+          {
+            type: 'image',
+            mime_type: mimeType,
+            data: base64,
+          },
+          {
+            type: 'text',
+            text: 'Extract order lines.',
+          },
+        ],
+        store: false,
+        generation_config: {
+          thinking_level: 'minimal',
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: COMPACT_RESPONSE_SCHEMA,
+        },
+      }),
+      timeoutPromise,
+    ]);
+
+    const aiMs = Math.round(performance.now() - tAiStart);
+    const text = interaction.output_text?.trim();
+    if (!text) {
+      throw new Error('EMPTY_OCR_RESPONSE');
+    }
+
+    const parsed = JSON.parse(text) as {
+      l?: string;
+      i?: Array<Record<string, unknown>>;
+    };
+
+    const detectedLanguage: 'ml' | 'en' | 'mixed' =
+      parsed.l === 'ml' || parsed.l === 'en' || parsed.l === 'mixed' ? parsed.l : 'mixed';
+
+    const rawItems = Array.isArray(parsed.i)
+      ? parsed.i.map((entry) => ({
+          n: String(entry?.n ?? '').trim(),
+          m: typeof entry?.m === 'string' && entry.m.trim() ? entry.m.trim() : undefined,
+          q: String(entry?.q ?? 'UNCLEAR').trim(),
+          u: String(entry?.u ?? 'UNCLEAR').trim(),
+          r: typeof entry?.r === 'string' && entry.r.trim() ? entry.r.trim() : undefined,
+          c: typeof entry?.c === 'number' && Number.isFinite(entry.c) ? entry.c : 1,
+        }))
+      : [];
+
+    return {
+      detectedLanguage,
+      rawItems,
+      aiMs,
+      model: OCR_MODEL,
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function runHandwritingOcr(
   payload: OcrRequestPayload
 ): Promise<{ status: number; body: OcrResult | { error: string } }> {
+  const tServerStart = performance.now();
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     return {
@@ -108,279 +380,179 @@ export async function runHandwritingOcr(
     };
   }
 
-  const rawData = (payload.imageBase64 ?? '').trim();
+  if (!payload || typeof payload !== 'object' || typeof payload.imageBase64 !== 'string') {
+    return { status: 400, body: { error: 'No image data was provided for OCR.' } };
+  }
+
+  const rawData = payload.imageBase64.trim();
   if (!rawData) {
     return { status: 400, body: { error: 'No image data was provided for OCR.' } };
   }
 
-  let mimeType = payload.mimeType || 'image/jpeg';
+  let mimeType =
+    typeof payload.mimeType === 'string' && payload.mimeType.trim()
+      ? payload.mimeType.trim().toLowerCase()
+      : 'image/jpeg';
   let base64 = rawData;
-  const dataUrlMatch = /^data:([^;]+);base64,(.+)$/.exec(rawData);
+  const dataUrlMatch = /^data:([^;]+);base64,(.+)$/s.exec(rawData);
   if (dataUrlMatch) {
-    mimeType = dataUrlMatch[1];
-    base64 = dataUrlMatch[2];
+    mimeType = dataUrlMatch[1].trim().toLowerCase();
+    base64 = dataUrlMatch[2].trim();
   }
 
-  const allowedMime = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+  const allowedMime = [
+    'image/jpeg',
+    'image/png',
+    'image/webp',
+    'image/gif',
+    'image/heic',
+    'image/heif',
+  ];
   if (!allowedMime.includes(mimeType)) {
-    mimeType = 'image/jpeg';
+    return {
+      status: 400,
+      body: {
+        error: 'Unsupported image format. Please upload a JPEG, PNG, WebP, or GIF image.',
+      },
+    };
   }
 
-  if (base64.length > 14_000_000) {
-    return { status: 413, body: { error: 'Image is too large. Please upload a smaller photo.' } };
+  if (!base64 || base64.length > 14_000_000) {
+    return {
+      status: base64 ? 413 : 400,
+      body: {
+        error: base64
+          ? 'Image is too large. Please upload a smaller photo.'
+          : 'No image data was provided for OCR.',
+      },
+    };
   }
 
   const catalog = Array.isArray(payload.knownVegetables)
-    ? payload.knownVegetables.filter((v) => v && typeof v.name === 'string' && v.name.trim())
+    ? payload.knownVegetables
+        .filter((v) => v && typeof v.name === 'string' && v.name.trim())
+        .slice(0, 120)
+        .map((v) => ({
+          id: typeof v.id === 'string' ? v.id.slice(0, 64) : undefined,
+          name: v.name.trim().slice(0, 80),
+          malayalamName:
+            typeof v.malayalamName === 'string' && v.malayalamName.trim()
+              ? v.malayalamName.trim().slice(0, 80)
+              : undefined,
+          defaultUnit:
+            typeof v.defaultUnit === 'string' ? v.defaultUnit.trim().slice(0, 10) : undefined,
+        }))
     : [];
 
-  const vocabLines = catalog
-    .slice(0, 80)
-    .map((v) =>
-      v.malayalamName
-        ? `${v.name} (${v.malayalamName}) [${v.defaultUnit ?? 'KG'}]`
-        : `${v.name} [${v.defaultUnit ?? 'KG'}]`
-    )
-    .join(', ');
+  const imageBytes = Math.floor((base64.length * 3) / 4);
+  const imageHash = crypto.createHash('sha256').update(base64).digest('hex');
 
-  const ai = new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
-
-  const systemInstruction = `You are a careful wholesale vegetable order OCR engine specializing in handwritten Malayalam (മലയാളം), English, and mixed Manglish/Malayalam order slips from camera, gallery, or WhatsApp.
-
-CRITICAL NO-GUESSING RULE:
-- NEVER invent, fabricate, or guess a quantity, unit, or vegetable name if it is illegible, smeared, crossed out, ambiguous, or missing.
-- If a quantity is unclear or missing, return quantityText: "UNCLEAR" and set quantityUnclear: true.
-- If a unit is unclear or not written, return unit: "UNCLEAR" and set unitUnclear: true.
-- If a vegetable name is smeared, cut off, or unsure, return your best literal reading (or "") and set nameUnclear: true with confidence: "low".
-
-Reading rules:
-1. Transcribe EVERY visible order line (ignore crossed-out lines unless clearly replaced beside them).
-2. Recognize Malayalam names and spelling variations (e.g., തക്കാളി/തകാളി = Tomato, സവാള/സവോള/ഉള്ളി = Red Onion, ചെറിയ ഉള്ളി/ചുവന്നുള്ളി = Shallots, ഉരുളക്കിഴങ്ങ്/കിഴങ്ങ് = Potato, പച്ചമുളക് = Green Chili, വെളുത്തുള്ളി = Garlic, ഇഞ്ചി = Ginger, കാരറ്റ് = Carrot, ബീൻസ് = Beans, കാബേജ്/മുട്ടക്കോസ് = Cabbage, കോളിഫ്ലവർ = Cauliflower, ബീറ്റ്റൂട്ട്/ബീട്രൂട്ട് = Beetroot, വെള്ളരിക്ക = Cucumber, വെണ്ടയ്ക്ക/വെണ്ട = Okra, വഴുതന/കത്തിരിക്ക = Brinjal, പാവയ്ക്ക/പാവക്ക = Bitter Gourd, പടവലങ്ങ = Snake Gourd, മുരിങ്ങക്കായ = Drumstick, കാപ്സിക്കം = Capsicum, നാരങ്ങ = Lemon, മല്ലിയില = Coriander, കറിവേപ്പില = Curry Leaves, പുതിനയില = Mint, ചീര = Spinach, മത്തങ്ങ = Pumpkin, കുമ്പളങ്ങ = Ash Gourd, ചേന = Elephant Yam, ചേമ്പ് = Taro Root, പയർ/അച്ചിങ്ങ = Long Beans, വാഴക്കായ/ഏത്തക്ക = Raw Banana) plus English/Manglish abbreviations ("Tom", "Pot", "Oni", "G.Chilli", "Cori", "Savala", "Vendakka", "Pavakka").
-3. Unit mapping (ONLY "Box", "KG", "PCS", or "UNCLEAR"):
-   - Box / bx / പെട്ടി / ബോക്സ് / crate / ctn / case -> "Box"
-   - kg / k / kilo / കിലോ -> "KG"
-   - grams (e.g., 500g, 250gm, 500 ഗ്രാം) -> convert to KG decimal in quantityText (500g = "0.5", unit = "KG")
-   - pcs / pc / no / nos / എണ്ണം / പീസ് / കെട്ട് / bundle -> "PCS"
-   - If NO unit is written and it is ambiguous, return unit: "UNCLEAR" and unitUnclear: true (do NOT guess!).
-4. Preserve decimals and fractions clearly in quantityText (e.g., "0.5", "1.5", "2.25", "1 1/2", or "UNCLEAR").
-5. Always populate originalText with the exact snippet written on that line so the user can double-check it against the photo.
-6. Set reviewReason to a short note whenever nameUnclear, quantityUnclear, unitUnclear, or confidence !== "high".
-7. If the photo contains no vegetable order list at all, return items: [].`;
-
-  const userPrompt = `Read this handwritten/WhatsApp vegetable order image${
-    payload.shopName ? ` for shop "${payload.shopName}"` : ''
-  } and extract each line accurately.
-${vocabLines ? `Existing FARMIO vegetable catalog (use exact matching English names when clearly the same vegetable): ${vocabLines}` : ''}
-Do NOT guess unclear quantities, units, or vegetable names — return "UNCLEAR" and set the unclear flag for manual correction.`;
-
-  try {
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      system_instruction: systemInstruction,
-      input: [
-        {
-          type: 'image',
-          mime_type: mimeType,
-          data: base64,
-        },
-        {
-          type: 'text',
-          text: userPrompt,
-        },
-      ],
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            detectedLanguage: {
-              type: 'string',
-              enum: ['ml', 'en', 'mixed'],
-            },
-            rawText: {
-              type: 'string',
-              description: 'Exact line-by-line transcription as visible on the image.',
-            },
-            items: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  vegetable: {
-                    type: 'string',
-                    description: 'English vegetable name or "" if illegible.',
-                  },
-                  malayalamName: {
-                    type: 'string',
-                    description: 'Malayalam name if written or known.',
-                  },
-                  quantityText: {
-                    type: 'string',
-                    description: 'Exact positive number/fraction string (e.g. "2", "0.5", "1 1/2"), or "UNCLEAR".',
-                  },
-                  unit: {
-                    type: 'string',
-                    enum: ['Box', 'KG', 'PCS', 'UNCLEAR'],
-                    description: 'Box, KG, PCS, or UNCLEAR if missing/ambiguous.',
-                  },
-                  confidence: {
-                    type: 'string',
-                    enum: ['high', 'medium', 'low'],
-                  },
-                  nameUnclear: { type: 'boolean' },
-                  quantityUnclear: { type: 'boolean' },
-                  unitUnclear: { type: 'boolean' },
-                  reviewReason: {
-                    type: 'string',
-                    description: 'Short explanation if anything is unclear or uncertain.',
-                  },
-                  originalText: {
-                    type: 'string',
-                    description: 'Exact handwritten snippet from that line.',
-                  },
-                },
-                required: ['vegetable', 'quantityText', 'unit', 'confidence'],
-              },
-            },
-          },
-          required: ['detectedLanguage', 'rawText', 'items'],
-        },
-      },
-    });
-
-    const text = interaction.output_text?.trim();
-    if (!text) {
-      return {
-        status: 502,
-        body: { error: 'OCR returned an empty response. Please try a clearer photo.' },
-      };
-    }
-
-    const parsed = JSON.parse(text) as {
-      detectedLanguage?: string;
-      rawText?: string;
-      items?: Array<Record<string, unknown>>;
-    };
-
-    const normalizedItems: OcrExtractedItem[] = Array.isArray(parsed.items)
-      ? parsed.items.map((raw): OcrExtractedItem => {
-          const extractedVeg = String(raw?.vegetable ?? '').trim();
-          const extractedMl = raw?.malayalamName ? String(raw.malayalamName).trim() : undefined;
-          const originalText = raw?.originalText ? String(raw.originalText).trim() : undefined;
-
-          // Match against the user's real FARMIO vegetable list
-          const match = matchVegetableToCatalog(
-            extractedVeg || originalText || '',
-            extractedMl,
-            catalog
-          );
-
-          const finalVeg = match.matched ? match.matched.name : extractedVeg;
-          const finalMl = match.matched?.malayalamName || extractedMl;
-
-          const quantity = parseHandwrittenQuantity(raw?.quantityText ?? raw?.quantity);
-          const unit = normalizeUnitToken(raw?.unit);
-
-          const rawConf = String(raw?.confidence ?? 'medium');
-          let confidence: 'high' | 'medium' | 'low' = VALID_CONFIDENCE.has(rawConf)
-            ? (rawConf as 'high' | 'medium' | 'low')
-            : 'medium';
-
-          const nameUnclear = Boolean(raw?.nameUnclear) || !finalVeg;
-          const quantityUnclear = Boolean(raw?.quantityUnclear) || quantity === null;
-          const unitUnclear = Boolean(raw?.unitUnclear) || unit === null;
-
-          if (nameUnclear || quantityUnclear) {
-            confidence = 'low';
-          } else if (unitUnclear && confidence === 'high') {
-            confidence = 'medium';
-          }
-
-          const reasons: string[] = [];
-          if (typeof raw?.reviewReason === 'string' && raw.reviewReason.trim()) {
-            reasons.push(raw.reviewReason.trim());
-          }
-          if (nameUnclear && !reasons.some((r) => /name|veg|spell/i.test(r))) {
-            reasons.push('Vegetable name unclear');
-          }
-          if (quantityUnclear && !reasons.some((r) => /qty|quant/i.test(r))) {
-            reasons.push('Quantity unclear — enter manually');
-          }
-          if (unitUnclear && !reasons.some((r) => /unit/i.test(r))) {
-            reasons.push('Unit missing — select Box, KG, or PCS');
-          }
-          if (!match.matched && finalVeg && !reasons.some((r) => /catalog|match/i.test(r))) {
-            reasons.push('Not in FARMIO catalog yet — verify spelling');
-          }
-
-          const needsReview =
-            nameUnclear ||
-            quantityUnclear ||
-            unitUnclear ||
-            confidence === 'low' ||
-            match.matchType === 'fuzzy';
-
-          return {
-            vegetable: finalVeg,
-            malayalamName: finalMl,
-            quantity,
-            unit,
-            confidence,
-            originalText,
-            matchedFromCatalog: Boolean(match.matched),
-            matchType: match.matchType,
-            nameUnclear,
-            quantityUnclear,
-            unitUnclear,
-            needsReview,
-            reviewReason: reasons.length > 0 ? reasons.join(' · ') : undefined,
-          };
-        })
-      : [];
-
-    const detectedLanguage =
-      parsed.detectedLanguage === 'ml' ||
-      parsed.detectedLanguage === 'en' ||
-      parsed.detectedLanguage === 'mixed'
-        ? parsed.detectedLanguage
-        : 'mixed';
-
+  // 1. Serve cached result instantly if the exact same image was already scanned.
+  const cached = getCachedExtraction(imageHash);
+  if (cached) {
+    const serverMs = Math.round(performance.now() - tServerStart);
     return {
       status: 200,
-      body: {
-        detectedLanguage,
-        rawText: typeof parsed.rawText === 'string' ? parsed.rawText : '',
-        items: normalizedItems,
-      },
+      body: buildResultFromExtraction(cached, catalog, {
+        model: cached.model,
+        aiMs: 0,
+        serverMs,
+        imageBytes,
+        cached: true,
+        deduplicated: false,
+      }),
     };
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'OCR request failed.';
-    if (/403|PERMISSION_DENIED|API_KEY_INVALID/i.test(message)) {
+  }
+
+  // 2. Coalesce identical concurrent requests so Gemini is never called twice for the same image.
+  const existingInFlight = inFlightRequests.get(imageHash);
+  if (existingInFlight) {
+    try {
+      const extraction = await existingInFlight;
+      const serverMs = Math.round(performance.now() - tServerStart);
       return {
-        status: 403,
-        body: {
-          error: 'Gemini API key is invalid or unauthorized. Please check Settings > Secrets.',
-        },
+        status: 200,
+        body: buildResultFromExtraction(extraction, catalog, {
+          model: extraction.model,
+          aiMs: extraction.aiMs,
+          serverMs,
+          imageBytes,
+          cached: false,
+          deduplicated: true,
+        }),
       };
+    } catch (err) {
+      return mapOcrError(err);
     }
-    if (/429|RESOURCE_EXHAUSTED/i.test(message)) {
-      return {
-        status: 429,
-        body: {
-          error: 'OCR quota reached temporarily. Please wait a moment and try again.',
-        },
-      };
-    }
+  }
+
+  const workPromise = callGeminiVision(apiKey, mimeType, base64);
+  inFlightRequests.set(imageHash, workPromise);
+
+  try {
+    const extraction = await workPromise;
+    setCachedExtraction(imageHash, extraction);
+    const serverMs = Math.round(performance.now() - tServerStart);
+    return {
+      status: 200,
+      body: buildResultFromExtraction(extraction, catalog, {
+        model: extraction.model,
+        aiMs: extraction.aiMs,
+        serverMs,
+        imageBytes,
+        cached: false,
+        deduplicated: false,
+      }),
+    };
+  } catch (err) {
+    return mapOcrError(err);
+  } finally {
+    inFlightRequests.delete(imageHash);
+  }
+}
+
+function mapOcrError(err: unknown): { status: number; body: { error: string } } {
+  if (err instanceof OcrTimeoutError) {
+    return {
+      status: 504,
+      body: { error: err.message },
+    };
+  }
+  const message = err instanceof Error ? err.message : 'OCR request failed.';
+  if (message === 'EMPTY_OCR_RESPONSE') {
     return {
       status: 502,
+      body: { error: 'OCR returned an empty response. Please try a clearer photo.' },
+    };
+  }
+  if (/abort|timeout|timed out/i.test(message)) {
+    return {
+      status: 504,
+      body: { error: 'OCR request timed out. Check your internet signal and try again.' },
+    };
+  }
+  if (/403|PERMISSION_DENIED|API_KEY_INVALID/i.test(message)) {
+    return {
+      status: 403,
       body: {
-        error: `Handwriting OCR error: ${message}`,
+        error: 'Gemini API key is invalid or unauthorized. Please check Settings > Secrets.',
       },
     };
   }
+  if (/429|RESOURCE_EXHAUSTED|rate limit/i.test(message)) {
+    return {
+      status: 429,
+      body: {
+        error: 'OCR rate limit reached temporarily. Please wait a minute and try again.',
+      },
+    };
+  }
+  return {
+    status: 502,
+    body: {
+      error:
+        'Handwriting OCR failed temporarily. Please retry with a clearer photo or enter items manually.',
+    },
+  };
 }
+

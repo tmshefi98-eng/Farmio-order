@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { AddCustomerModal } from './components/farmio/AddCustomerModal';
 import { BackupAndApkView } from './components/farmio/BackupAndApkView';
 import { ExcelSheetView } from './components/farmio/ExcelSheetView';
 import { FarmioBottomNav } from './components/farmio/FarmioBottomNav';
@@ -20,7 +21,16 @@ import {
   VegetableItem,
 } from './types/farmio';
 import { getTodayKey } from './utils/date';
+import {
+  buildDailyOrderSheet,
+  isSameDailySheetVegetable,
+} from './utils/dailyOrderSheet';
 import { buildConsolidatedMatrix } from './utils/farmioMatrix';
+import {
+  clearCustomerUnfinishedLines,
+  getAllShops,
+  validateNewCustomerName,
+} from './utils/farmioShops';
 import { ensureDayRecord, loadFarmioStore, saveFarmioStore } from './utils/farmioStorage';
 import { createId } from './utils/format';
 
@@ -30,9 +40,12 @@ export default function App() {
   const [selectedDate, setSelectedDate] = useState<string>(() => getTodayKey());
   const [selectedShop, setSelectedShop] = useState<'ALL' | ShopName>('ALL');
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [addCustomerOpen, setAddCustomerOpen] = useState(false);
   const [sheetDefaultShop, setSheetDefaultShop] = useState<ShopName>(SHOPS[0]);
   const [editingLine, setEditingLine] = useState<OrderLine | null>(null);
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
+
+  const allShops = useMemo(() => getAllShops(store.customShops, SHOPS), [store.customShops]);
 
   const showToast = (msg: string, error = false) => setToast({ msg, error });
 
@@ -49,7 +62,10 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSheetOpen(false);
+      if (e.key === 'Escape') {
+        setSheetOpen(false);
+        setAddCustomerOpen(false);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -60,7 +76,15 @@ export default function App() {
     [store.days, selectedDate]
   );
 
-  const matrix = useMemo(() => buildConsolidatedMatrix(currentDay), [currentDay]);
+  const matrix = useMemo(
+    () => buildConsolidatedMatrix(currentDay, allShops),
+    [currentDay, allShops]
+  );
+
+  const dailySheet = useMemo(
+    () => buildDailyOrderSheet(currentDay),
+    [currentDay]
+  );
 
   const updateDay = (date: string, updater: (day: DayRecord) => DayRecord) => {
     setStore((prev) => {
@@ -116,12 +140,14 @@ export default function App() {
             : l
         );
       } else {
-        // Merge into matching shop + vegetable + unit line when adding manually
+        // Merge only into a matching unfinished manual line (never alter confirmed orders)
         const existing = day.lines.find(
           (l) =>
             l.shop === data.shop &&
             l.vegetable.toLowerCase() === data.vegetable.toLowerCase() &&
             l.unit === data.unit &&
+            l.source === 'manual' &&
+            !l.confirmed &&
             !l.note &&
             !data.note
         );
@@ -201,6 +227,49 @@ export default function App() {
     showToast('Order line removed');
   };
 
+  const handleClearCustomerOrder = (shop: ShopName) => {
+    let clearedCount = 0;
+    setStore((prev) => {
+      const existing = ensureDayRecord(prev.days, selectedDate);
+      const { nextLines, cleared } = clearCustomerUnfinishedLines(existing.lines, shop);
+      clearedCount = cleared;
+      if (cleared === 0) return prev;
+      return {
+        ...prev,
+        days: {
+          ...prev.days,
+          [selectedDate]: {
+            ...existing,
+            lines: nextLines,
+            updatedAt: Date.now(),
+          },
+        },
+      };
+    });
+    if (clearedCount > 0) {
+      showToast(
+        `Cleared ${clearedCount} unfinished item${clearedCount === 1 ? '' : 's'} for ${shop}`
+      );
+    } else {
+      showToast(`No unfinished order to clear for ${shop}`);
+    }
+  };
+
+  const handleAddCustomer = (rawName: string): { ok: true } | { ok: false; error: string } => {
+    const check = validateNewCustomerName(rawName, allShops);
+    if (!check.ok) return check;
+    setStore((prev) => {
+      const currentCustom = prev.customShops ?? [];
+      return {
+        ...prev,
+        customShops: [...currentCustom, check.name],
+      };
+    });
+    setSelectedShop(check.name);
+    showToast(`Added customer "${check.name}"`);
+    return { ok: true };
+  };
+
   const handleSetCellQuantity = (
     vegetable: string,
     malayalamName: string | undefined,
@@ -213,7 +282,7 @@ export default function App() {
         (l) =>
           !(
             l.shop === shop &&
-            l.vegetable.toLowerCase() === vegetable.toLowerCase() &&
+            isSameDailySheetVegetable(l.vegetable, vegetable) &&
             l.unit === unit
           )
       );
@@ -300,6 +369,7 @@ export default function App() {
             quantity: Number((nextLines[matchIdx].quantity + safeQty).toFixed(2)),
             malayalamName: nextLines[matchIdx].malayalamName || item.malayalamName,
             source: 'ocr',
+            confirmed: true,
             sourcePhotoId: photoId,
           };
         } else {
@@ -311,6 +381,7 @@ export default function App() {
             quantity: safeQty,
             unit: safeUnit,
             source: 'ocr',
+            confirmed: true,
             sourcePhotoId: photoId,
             createdAt: Date.now() + idx,
           });
@@ -388,6 +459,7 @@ export default function App() {
       <main className="mx-auto w-full max-w-7xl flex-1 px-4 sm:px-6 lg:px-8 pt-5 sm:pt-7 pb-24 md:pb-12">
         {activeTab === 'orders' && (
           <OrdersView
+            shops={allShops}
             selectedDate={selectedDate}
             day={currentDay}
             days={store.days}
@@ -396,6 +468,8 @@ export default function App() {
             onSelectDate={setSelectedDate}
             onSelectShop={setSelectedShop}
             onOpenAdd={openAddSheet}
+            onAddCustomer={() => setAddCustomerOpen(true)}
+            onClearOrder={handleClearCustomerOrder}
             onEditLine={(line) => {
               setEditingLine(line);
               setSheetDefaultShop(line.shop);
@@ -411,6 +485,7 @@ export default function App() {
 
         {activeTab === 'ocr' && (
           <OcrScanView
+            shops={allShops}
             selectedDate={selectedDate}
             day={currentDay}
             defaultShop={selectedShop === 'ALL' ? SHOPS[0] : selectedShop}
@@ -426,7 +501,7 @@ export default function App() {
           <ExcelSheetView
             selectedDate={selectedDate}
             day={currentDay}
-            matrix={matrix}
+            sheet={dailySheet}
             onUpdateDayNote={(dayNote) => updateDay(selectedDate, (d) => ({ ...d, dayNote }))}
             onSetCellQuantity={handleSetCellQuantity}
             onToast={(msg) => showToast(msg)}
@@ -435,6 +510,7 @@ export default function App() {
 
         {activeTab === 'vegetables' && (
           <VegetablesView
+            shops={allShops}
             vegetables={store.vegetables}
             defaultShop={selectedShop === 'ALL' ? SHOPS[0] : selectedShop}
             onSaveVegetable={handleSaveVegetable}
@@ -456,6 +532,7 @@ export default function App() {
 
         {activeTab === 'backup' && (
           <BackupAndApkView
+            shops={allShops}
             store={store}
             onOpenDate={(date) => {
               setSelectedDate(date);
@@ -481,12 +558,20 @@ export default function App() {
 
       <OrderLineSheet
         open={sheetOpen}
+        shops={allShops}
         editingLine={editingLine}
         defaultShop={sheetDefaultShop}
         vegetables={store.vegetables}
         onClose={() => setSheetOpen(false)}
         onSave={handleSaveOrderLine}
         onDelete={handleDeleteLine}
+      />
+
+      <AddCustomerModal
+        open={addCustomerOpen}
+        existingShops={allShops}
+        onClose={() => setAddCustomerOpen(false)}
+        onAddCustomer={handleAddCustomer}
       />
 
       {toast && (

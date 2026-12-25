@@ -1,8 +1,11 @@
-import { DayRecord, ORDER_UNITS, SHOPS } from '../types/farmio';
-import { ConsolidatedMatrix } from './farmioMatrix';
+import { DAILY_SHEET_SHOPS } from '../data/dailyOrderSheet';
+import { DayRecord, ORDER_UNITS } from '../types/farmio';
+import { DailyOrderSheetData, buildDailyOrderSheet } from './dailyOrderSheet';
 
 function escapeXml(value: string | number): string {
   return String(value)
+    // Strip illegal XML 1.0 control characters so Excel never flags the .xlsx as corrupt
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -118,49 +121,55 @@ function buildZipStore(entries: Array<{ name: string; content: string }>): Uint8
 }
 
 /**
- * Styles:
+ * Monochrome Black & White styles tuned for crisp single-page A4 Landscape printing:
  * 0 - Default
- * 1 - Title (Bold 15pt green)
- * 2 - Meta subtitle
- * 3 - Table Header (White bold on #1B6B3A)
- * 4 - Veg text (white bg)
- * 5 - Number cell (white bg, center)
- * 6 - Zebra veg text (#F2F7F3)
- * 7 - Zebra number cell (#F2F7F3, center)
- * 8 - Row Total cell (bold #E6F4EB, center)
- * 9 - Grand Total Label (bold #D9ECE0, left)
- * 10 - Grand Total Value (bold #D9ECE0, center)
- * 11 - Section Divider Header (bold white on #14532D)
- * 12 - Total Header Col (bold white on #14532D)
- * 13 - Dispatch Note banner (italic/medium #142319 on #F2F7F3)
+ * 1 - Title (Bold 13pt black)
+ * 2 - Meta subtitle / signature (9pt dark gray)
+ * 3 - Table Header (Bold 10pt black on #E5E5E5, medium bottom border)
+ * 4 - Veg text (white bg, black text, left-aligned, readable 10pt)
+ * 5 - Number / Unit cell (white bg, center)
+ * 6 - Zebra veg text (#F5F5F5 bg, black text)
+ * 7 - Zebra number / Unit cell (#F5F5F5 bg, center)
+ * 8 - Row Total cell (bold black on #EDEDED, center)
+ * 9 - Grand Total Label (bold black on #DCDCDC, left)
+ * 10 - Grand Total Value (bold black on #DCDCDC, center)
+ * 11 - Section Divider Header (bold 9pt white on #262626)
+ * 12 - Total Header Col (bold 10pt black on #D4D4D4)
+ * 13 - Dispatch Note banner (italic 9.5pt black on #F5F5F5)
  */
 const STYLES_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-  <fonts count="7">
-    <font><sz val="10"/><name val="Calibri"/><color rgb="FF142319"/></font>
-    <font><b/><sz val="15"/><name val="Calibri"/><color rgb="FF1B6B3A"/></font>
-    <font><sz val="10"/><name val="Calibri"/><color rgb="FF4B5E50"/></font>
-    <font><b/><sz val="10"/><name val="Calibri"/><color rgb="FFFFFFFF"/></font>
-    <font><b/><sz val="10"/><name val="Calibri"/><color rgb="FF142319"/></font>
+  <fonts count="6">
+    <font><sz val="10"/><name val="Calibri"/><color rgb="FF000000"/></font>
+    <font><b/><sz val="13"/><name val="Calibri"/><color rgb="FF000000"/></font>
+    <font><sz val="9"/><name val="Calibri"/><color rgb="FF262626"/></font>
+    <font><b/><sz val="10"/><name val="Calibri"/><color rgb="FF000000"/></font>
     <font><b/><sz val="9"/><name val="Calibri"/><color rgb="FFFFFFFF"/></font>
-    <font><i/><sz val="10"/><name val="Calibri"/><color rgb="FF142319"/></font>
+    <font><i/><sz val="9"/><name val="Calibri"/><color rgb="FF000000"/></font>
   </fonts>
   <fills count="7">
     <fill><patternFill patternType="none"/></fill>
     <fill><patternFill patternType="gray125"/></fill>
-    <fill><patternFill patternType="solid"><fgColor rgb="FF1B6B3A"/></patternFill></fill>
-    <fill><patternFill patternType="solid"><fgColor rgb="FFF2F7F3"/></patternFill></fill>
-    <fill><patternFill patternType="solid"><fgColor rgb="FFE6F4EB"/></patternFill></fill>
-    <fill><patternFill patternType="solid"><fgColor rgb="FFD9ECE0"/></patternFill></fill>
-    <fill><patternFill patternType="solid"><fgColor rgb="FF14532D"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFE5E5E5"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFF5F5F5"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFEDEDED"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFDCDCDC"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF262626"/></patternFill></fill>
   </fills>
-  <borders count="2">
+  <borders count="3">
     <border><left/><right/><top/><bottom/><diagonal/></border>
     <border>
-      <left style="thin"><color rgb="FFB8CBBF"/></left>
-      <right style="thin"><color rgb="FFB8CBBF"/></right>
-      <top style="thin"><color rgb="FFB8CBBF"/></top>
-      <bottom style="thin"><color rgb="FFB8CBBF"/></bottom>
+      <left style="thin"><color rgb="FF595959"/></left>
+      <right style="thin"><color rgb="FF595959"/></right>
+      <top style="thin"><color rgb="FF595959"/></top>
+      <bottom style="thin"><color rgb="FF595959"/></bottom>
+      <diagonal/>
+    </border>
+    <border>
+      <left style="thin"><color rgb="FF000000"/></left>
+      <right style="thin"><color rgb="FF000000"/></right>
+      <top style="medium"><color rgb="FF000000"/></top>
+      <bottom style="medium"><color rgb="FF000000"/></bottom>
       <diagonal/>
     </border>
   </borders>
@@ -171,17 +180,17 @@ const STYLES_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
     <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment vertical="center"/></xf>
     <xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment vertical="center"/></xf>
-    <xf numFmtId="0" fontId="3" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
-    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="3" fillId="2" borderId="2" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
     <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
-    <xf numFmtId="0" fontId="0" fillId="3" borderId="1" xfId="0" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="3" borderId="1" xfId="0" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
     <xf numFmtId="0" fontId="0" fillId="3" borderId="1" xfId="0" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
-    <xf numFmtId="0" fontId="4" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
-    <xf numFmtId="0" fontId="4" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
-    <xf numFmtId="0" fontId="4" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
-    <xf numFmtId="0" fontId="5" fillId="6" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
-    <xf numFmtId="0" fontId="3" fillId="6" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
-    <xf numFmtId="0" fontId="6" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="3" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="3" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="3" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="4" fillId="6" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="3" fillId="5" borderId="2" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="5" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
   </cellXfs>
   <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>`;
@@ -191,55 +200,61 @@ function cellStr(ref: string, text: string, style: number): string {
 }
 
 function cellNum(ref: string, num: number, style: number): string {
-  return `<c r="${ref}" s="${style}"><v>${num}</v></c>`;
+  const safe = Number.isFinite(num) ? num : 0;
+  return `<c r="${ref}" s="${style}"><v>${safe}</v></c>`;
 }
 
 function cellFormula(ref: string, formula: string, cachedVal: number, style: number): string {
-  return `<c r="${ref}" s="${style}"><f>${escapeXml(formula)}</f><v>${cachedVal}</v></c>`;
+  const safe = Number.isFinite(cachedVal) ? cachedVal : 0;
+  return `<c r="${ref}" s="${style}"><f>${escapeXml(formula)}</f><v>${safe}</v></c>`;
 }
 
-export function buildFarmioXlsxBytes(day: DayRecord, matrix: ConsolidatedMatrix): Uint8Array {
-  const totalCols = 3 + SHOPS.length + 1; // #, Vegetable, Unit, 8 shops, Total = 12 cols (A..L)
+export function buildFarmioXlsxBytes(
+  day: DayRecord,
+  sheetData?: DailyOrderSheetData
+): Uint8Array {
+  const data = sheetData ?? buildDailyOrderSheet(day);
+  const shopList = DAILY_SHEET_SHOPS;
+  const totalCols = 3 + shopList.length + 1; // #, Vegetable, Unit, 8 shops, Total (12 cols: A..L)
   const lastCol = colLetter(totalCols - 1);
 
   const sheetRows: string[] = [];
 
-  // Row 1: Title
+  // Row 1: Compact Title & Date header
   sheetRows.push(
-    `<row r="1" ht="27" customHeight="1">${cellStr('A1', 'FARMIO ORDER — Daily Consolidated Master Vegetable Sheet', 1)}</row>`
+    `<row r="1" ht="20" customHeight="1">${cellStr('A1', `FARMIO ORDER — Daily Order Sheet (${day.date})`, 1)}</row>`
   );
-  // Row 2: Date & Source Metadata
-  const metaText = `Order Date: ${day.date}   |   Active Shops: ${matrix.activeShops}/${SHOPS.length}   |   Confirmed Lines: ${matrix.totalLines} (${matrix.manualLines} manual, ${matrix.ocrLines} OCR)   |   Units kept separate (Box / KG / PCS)`;
-  sheetRows.push(`<row r="2" ht="18" customHeight="1">${cellStr('A2', metaText, 2)}</row>`);
-  // Row 3: Dispatch Notes
-  const noteText = `Dispatch Notes: ${day.dayNote?.trim() ? day.dayNote.trim() : '—'}`;
-  sheetRows.push(`<row r="3" ht="20" customHeight="1">${cellStr('A3', noteText, 13)}</row>`);
-  // Row 4: Blank spacer
-  sheetRows.push('<row r="4" ht="8" customHeight="1"/>');
+  // Row 2: Metadata & Dispatch Notes (merged across A2:L2)
+  const notePart = day.dayNote?.trim() ? `   |   Note: ${day.dayNote.trim()}` : '';
+  const metaText = `Shops: ${data.activeShops}/${shopList.length}   |   Orders: ${data.totalLines} (${data.manualLines} manual, ${data.ocrLines} OCR)   |   Units kept separate (Box / KG / PCS)${notePart}`;
+  sheetRows.push(`<row r="2" ht="15" customHeight="1">${cellStr('A2', metaText, 2)}</row>`);
 
-  // Row 5: Table headers (repeated on printed pages via _xlnm.Print_Titles)
-  const headers = ['#', 'Vegetable', 'Unit', ...SHOPS, 'Row Total'];
+  // Row 3: Blank tiny spacer
+  sheetRows.push('<row r="3" ht="4" customHeight="1"/>');
+
+  // Row 4: Table Header
+  const headers = ['#', 'Vegetable', 'Unit', ...shopList, 'Total'];
   const headerCells = headers
-    .map((h, i) => cellStr(`${colLetter(i)}5`, h, i === totalCols - 1 ? 12 : 3))
+    .map((h, i) => cellStr(`${colLetter(i)}4`, h, i === totalCols - 1 ? 12 : 3))
     .join('');
-  sheetRows.push(`<row r="5" ht="26" customHeight="1">${headerCells}</row>`);
+  sheetRows.push(`<row r="4" ht="18" customHeight="1">${headerCells}</row>`);
 
-  const firstDataRow = 6;
-  matrix.rows.forEach((row, idx) => {
+  const firstDataRow = 5;
+  data.rows.forEach((row, idx) => {
     const r = firstDataRow + idx;
     const isAlt = idx % 2 === 1;
     const nameStyle = isAlt ? 6 : 4;
     const numStyle = isAlt ? 7 : 5;
-    const label = row.malayalamName ? `${row.vegetable} (${row.malayalamName})` : row.vegetable;
 
+    // Never abbreviate or alter exact vegetable name
     const cells: string[] = [
       cellNum(`A${r}`, idx + 1, numStyle),
-      cellStr(`B${r}`, label, nameStyle),
+      cellStr(`B${r}`, row.vegetable, nameStyle),
       cellStr(`C${r}`, row.unit, numStyle),
     ];
 
-    SHOPS.forEach((shop, sIdx) => {
-      const val = row.quantities[shop];
+    shopList.forEach((shop, sIdx) => {
+      const val = row.quantities[shop] ?? 0;
       const ref = `${colLetter(3 + sIdx)}${r}`;
       if (val > 0) {
         cells.push(cellNum(ref, val, numStyle));
@@ -249,26 +264,23 @@ export function buildFarmioXlsxBytes(day: DayRecord, matrix: ConsolidatedMatrix)
     });
 
     const sumStart = `${colLetter(3)}${r}`;
-    const sumEnd = `${colLetter(3 + SHOPS.length - 1)}${r}`;
+    const sumEnd = `${colLetter(3 + shopList.length - 1)}${r}`;
     cells.push(cellFormula(`${lastCol}${r}`, `SUM(${sumStart}:${sumEnd})`, row.total, 8));
 
-    sheetRows.push(`<row r="${r}" ht="20" customHeight="1">${cells.join('')}</row>`);
+    sheetRows.push(`<row r="${r}" ht="13.5" customHeight="1">${cells.join('')}</row>`);
   });
 
-  const lastDataRow = Math.max(firstDataRow, firstDataRow + matrix.rows.length - 1);
-  const sectionRow = firstDataRow + matrix.rows.length + 1;
+  const lastDataRow = Math.max(firstDataRow, firstDataRow + data.rows.length - 1);
+  const sectionRow = lastDataRow + 1;
 
-  // Spacer before Grand Total section
-  sheetRows.push(`<row r="${sectionRow - 1}" ht="8" customHeight="1"/>`);
-
-  // Grand Total Section header banner
+  // Grand Total Section Banner
   const gtBannerCells: string[] = [
-    cellStr(`A${sectionRow}`, 'GRAND TOTAL SECTION — SEPARATE BY UNIT (BOX, KG, PCS)', 11),
+    cellStr(`A${sectionRow}`, 'GRAND TOTAL BY UNIT (BOX, KG, PCS)', 11),
   ];
   for (let i = 1; i < totalCols; i++) {
     gtBannerCells.push(cellStr(`${colLetter(i)}${sectionRow}`, '', 11));
   }
-  sheetRows.push(`<row r="${sectionRow}" ht="20" customHeight="1">${gtBannerCells.join('')}</row>`);
+  sheetRows.push(`<row r="${sectionRow}" ht="15" customHeight="1">${gtBannerCells.join('')}</row>`);
 
   // Separate Grand Total rows per unit using real Excel SUMIF formulas
   ORDER_UNITS.forEach((unit, uIdx) => {
@@ -279,56 +291,58 @@ export function buildFarmioXlsxBytes(day: DayRecord, matrix: ConsolidatedMatrix)
       cellStr(`C${r}`, unit, 10),
     ];
 
-    SHOPS.forEach((shop, sIdx) => {
+    shopList.forEach((shop, sIdx) => {
       const col = colLetter(3 + sIdx);
-      const cached = matrix.unitTotals[unit].byShop[shop];
+      const cached = data.unitTotals[unit].byShop[shop] ?? 0;
       const formula = `SUMIF($C$${firstDataRow}:$C$${lastDataRow},"${unit}",${col}$${firstDataRow}:${col}$${lastDataRow})`;
       cells.push(cellFormula(`${col}${r}`, formula, cached, 10));
     });
 
     const sumFormula = `SUMIF($C$${firstDataRow}:$C$${lastDataRow},"${unit}",$${lastCol}$${firstDataRow}:$${lastCol}$${lastDataRow})`;
-    cells.push(cellFormula(`${lastCol}${r}`, sumFormula, matrix.unitTotals[unit].grand, 10));
+    cells.push(cellFormula(`${lastCol}${r}`, sumFormula, data.unitTotals[unit].grand, 10));
 
-    sheetRows.push(`<row r="${r}" ht="21" customHeight="1">${cells.join('')}</row>`);
+    sheetRows.push(`<row r="${r}" ht="15" customHeight="1">${cells.join('')}</row>`);
   });
 
-  // Signature block at bottom for A4 printed dispatch sheet
-  const sigRow = sectionRow + 1 + ORDER_UNITS.length + 2;
+  // Compact Signature line at bottom of single-page A4 sheet
+  const sigRow = sectionRow + ORDER_UNITS.length + 1;
+  const sigCol2 = colLetter(Math.floor(totalCols / 3));
+  const sigCol3 = colLetter(Math.floor((totalCols * 2) / 3));
   sheetRows.push(
-    `<row r="${sigRow}" ht="20" customHeight="1">${cellStr(`A${sigRow}`, 'Prepared by: _____________________', 2)}${cellStr(`E${sigRow}`, 'Packed / Checked by: _____________________', 2)}${cellStr(`I${sigRow}`, 'Dispatch Driver: _____________________', 2)}</row>`
+    `<row r="${sigRow}" ht="18" customHeight="1">${cellStr(`A${sigRow}`, 'Prepared by: ________________', 2)}${cellStr(`${sigCol2}${sigRow}`, 'Checked by: ________________', 2)}${cellStr(`${sigCol3}${sigRow}`, 'Driver: ________________', 2)}</row>`
   );
 
-  // Column widths tuned for A4 landscape fit
+  // Suitable column widths for readable unabbreviated names + all 8 shops on A4 Landscape
   const colWidths = [
-    4.5, // #
-    24, // Vegetable
-    7, // Unit
-    ...SHOPS.map(() => 10.5),
-    11, // Row Total
+    3.8, // #
+    22, // Vegetable (fits longest names cleanly on 1 line without abbreviation)
+    5.5, // Unit
+    ...shopList.map(() => 10.5), // 8 shops
+    9.5, // Total
   ];
   const colsXml = colWidths
     .map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`)
     .join('');
 
+  // Strict ECMA-376 element order: sheetPr -> sheetViews -> sheetFormatPr -> cols -> sheetData -> mergeCells -> pageMargins -> pageSetup
   const sheetXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>
   <sheetViews>
     <sheetView tabSelected="1" workbookViewId="0">
-      <pane ySplit="5" topLeftCell="A6" activePane="bottomLeft" state="frozen"/>
+      <pane ySplit="4" topLeftCell="A5" activePane="bottomLeft" state="frozen"/>
     </sheetView>
   </sheetViews>
-  <sheetFormatPr defaultRowHeight="19"/>
+  <sheetFormatPr defaultRowHeight="13.5"/>
   <cols>${colsXml}</cols>
   <sheetData>${sheetRows.join('')}</sheetData>
-  <mergeCells count="4">
+  <mergeCells count="3">
     <mergeCell ref="A1:${lastCol}1"/>
     <mergeCell ref="A2:${lastCol}2"/>
-    <mergeCell ref="A3:${lastCol}3"/>
     <mergeCell ref="A${sectionRow}:${lastCol}${sectionRow}"/>
   </mergeCells>
-  <pageMargins left="0.28" right="0.28" top="0.35" bottom="0.35" header="0.18" footer="0.18"/>
-  <pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="0"/>
-  <sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>
+  <pageMargins left="0.22" right="0.22" top="0.22" bottom="0.22" header="0.1" footer="0.1"/>
+  <pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="1" blackAndWhite="1"/>
 </worksheet>`;
 
   const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -346,13 +360,15 @@ export function buildFarmioXlsxBytes(day: DayRecord, matrix: ConsolidatedMatrix)
 </Relationships>`;
 
   const sheetName = `Orders ${day.date}`;
+  const escapedSheetName = escapeXml(sheetName);
   const workbookXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
   <sheets>
-    <sheet name="${escapeXml(sheetName)}" sheetId="1" r:id="rId1"/>
+    <sheet name="${escapedSheetName}" sheetId="1" r:id="rId1"/>
   </sheets>
   <definedNames>
-    <definedName name="_xlnm.Print_Titles" localSheetId="0">'${escapeXml(sheetName)}'!$1:$5</definedName>
+    <definedName name="_xlnm.Print_Area" localSheetId="0">'${escapedSheetName}'!$A$1:$${lastCol}$${sigRow}</definedName>
+    <definedName name="_xlnm.Print_Titles" localSheetId="0">'${escapedSheetName}'!$1:$4</definedName>
   </definedNames>
 </workbook>`;
 
@@ -372,8 +388,11 @@ export function buildFarmioXlsxBytes(day: DayRecord, matrix: ConsolidatedMatrix)
   ]);
 }
 
-export function createFarmioXlsxFile(day: DayRecord, matrix: ConsolidatedMatrix): File {
-  const bytes = buildFarmioXlsxBytes(day, matrix);
+export function createFarmioXlsxFile(
+  day: DayRecord,
+  sheetData?: DailyOrderSheetData
+): File {
+  const bytes = buildFarmioXlsxBytes(day, sheetData);
   const blob = new Blob(
     [bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer],
     {
@@ -385,14 +404,19 @@ export function createFarmioXlsxFile(day: DayRecord, matrix: ConsolidatedMatrix)
   });
 }
 
-export function downloadFarmioXlsx(day: DayRecord, matrix: ConsolidatedMatrix): void {
-  const file = createFarmioXlsxFile(day, matrix);
+export function downloadFarmioXlsx(
+  day: DayRecord,
+  sheetData?: DailyOrderSheetData
+): void {
+  const file = createFarmioXlsxFile(day, sheetData);
   const url = URL.createObjectURL(file);
   const a = document.createElement('a');
   a.href = url;
   a.download = file.name;
+  a.rel = 'noopener';
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  // Android Chrome download manager reads the blob asynchronously; revoke after delay.
+  window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }

@@ -1,8 +1,9 @@
 import { Check, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import { FormEvent, useMemo, useState } from 'react';
-import { ORDER_UNITS, OrderUnit, SHOPS, ShopName, VegetableItem } from '../../types/farmio';
+import { ORDER_UNITS, OrderUnit, ShopName, VegetableItem } from '../../types/farmio';
 
 interface VegetablesViewProps {
+  shops: readonly string[];
   vegetables: VegetableItem[];
   defaultShop: ShopName;
   onSaveVegetable: (veg: Omit<VegetableItem, 'id'> & { id?: string }) => void;
@@ -11,6 +12,7 @@ interface VegetablesViewProps {
 }
 
 export function VegetablesView({
+  shops,
   vegetables,
   defaultShop,
   onSaveVegetable,
@@ -26,7 +28,7 @@ export function VegetablesView({
   const [name, setName] = useState('');
   const [malayalamName, setMalayalamName] = useState('');
   const [defaultUnit, setDefaultUnit] = useState<OrderUnit>('KG');
-  const [defaultQty, setDefaultQty] = useState(1);
+  const [defaultQty, setDefaultQty] = useState('1');
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -46,7 +48,7 @@ export function VegetablesView({
     setName('');
     setMalayalamName('');
     setDefaultUnit('KG');
-    setDefaultQty(1);
+    setDefaultQty('1');
     setFormOpen(true);
   };
 
@@ -55,7 +57,7 @@ export function VegetablesView({
     setName(v.name);
     setMalayalamName(v.malayalamName ?? '');
     setDefaultUnit(v.defaultUnit);
-    setDefaultQty(v.defaultQty);
+    setDefaultQty(String(v.defaultQty));
     setFormOpen(true);
   };
 
@@ -63,12 +65,14 @@ export function VegetablesView({
     e.preventDefault();
     const trimmed = name.trim();
     if (!trimmed) return;
+    const parsedQty = Number(defaultQty);
+    if (!Number.isFinite(parsedQty) || parsedQty <= 0) return;
     onSaveVegetable({
       id: editing?.id,
       name: trimmed,
       malayalamName: malayalamName.trim() || undefined,
       defaultUnit,
-      defaultQty: Number.isFinite(defaultQty) && defaultQty > 0 ? Number(defaultQty.toFixed(2)) : 1,
+      defaultQty: Number(parsedQty.toFixed(2)),
     });
     setFormOpen(false);
   };
@@ -125,7 +129,7 @@ export function VegetablesView({
             onChange={(e) => setTargetShop(e.target.value as ShopName)}
             className="min-h-[42px] rounded-xl border border-[#D7E3D9] bg-white px-3 text-sm font-medium text-[#142319] focus:border-[#1B6B3A] focus:outline-none"
           >
-            {SHOPS.map((s) => (
+            {shops.map((s) => (
               <option key={s} value={s}>
                 {s}
               </option>
@@ -270,9 +274,10 @@ export function VegetablesView({
                     type="number"
                     min="0.1"
                     step="any"
+                    inputMode="decimal"
                     required
                     value={defaultQty}
-                    onChange={(e) => setDefaultQty(Number(e.target.value))}
+                    onChange={(e) => setDefaultQty(e.target.value)}
                     className="min-h-[44px] w-full rounded-lg border border-[#BCCDBD] px-3.5 font-mono text-sm tabular-nums text-[#142319] focus:border-[#1B6B3A] focus:outline-none"
                   />
                 </div>

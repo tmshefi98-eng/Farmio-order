@@ -9,7 +9,8 @@ export const SHOPS = [
   'Retails',
 ] as const;
 
-export type ShopName = (typeof SHOPS)[number];
+export type DefaultShopName = (typeof SHOPS)[number];
+export type ShopName = string;
 
 export const ORDER_UNITS = ['Box', 'KG', 'PCS'] as const;
 
@@ -36,6 +37,8 @@ export interface OrderLine {
   unit: OrderUnit;
   note?: string;
   source: 'manual' | 'ocr';
+  /** True for confirmed orders (including OCR-confirmed lines); protected from Clear Order */
+  confirmed?: boolean;
   sourcePhotoId?: string;
   createdAt: number;
 }
@@ -85,6 +88,8 @@ export interface FarmioStore {
   version: 2;
   days: Record<string, DayRecord>;
   vegetables: VegetableItem[];
+  /** User-added custom customer names persisted permanently alongside SHOPS */
+  customShops?: string[];
   lastBackupAt?: number;
 }
 

@@ -4,7 +4,6 @@ import {
   ORDER_UNITS,
   OrderLine,
   OrderUnit,
-  SHOPS,
   ShopName,
   UNIT_STEPS,
   VegetableItem,
@@ -12,6 +11,7 @@ import {
 
 interface OrderLineSheetProps {
   open: boolean;
+  shops: readonly string[];
   editingLine: OrderLine | null;
   defaultShop: ShopName;
   vegetables: VegetableItem[];
@@ -33,6 +33,7 @@ interface OrderLineSheetProps {
 
 export function OrderLineSheet({
   open,
+  shops,
   editingLine,
   defaultShop,
   vegetables,
@@ -43,7 +44,7 @@ export function OrderLineSheet({
   const [shop, setShop] = useState<ShopName>(defaultShop);
   const [vegetable, setVegetable] = useState('');
   const [malayalamName, setMalayalamName] = useState('');
-  const [quantity, setQuantity] = useState(1);
+  const [quantity, setQuantity] = useState('1');
   const [unit, setUnit] = useState<OrderUnit>('KG');
   const [note, setNote] = useState('');
   const [saveToList, setSaveToList] = useState(true);
@@ -55,7 +56,7 @@ export function OrderLineSheet({
       setShop(editingLine.shop);
       setVegetable(editingLine.vegetable);
       setMalayalamName(editingLine.malayalamName ?? '');
-      setQuantity(editingLine.quantity);
+      setQuantity(String(editingLine.quantity));
       setUnit(editingLine.unit);
       setNote(editingLine.note ?? '');
       setSaveToList(false);
@@ -63,7 +64,7 @@ export function OrderLineSheet({
       setShop(defaultShop);
       setVegetable('');
       setMalayalamName('');
-      setQuantity(1);
+      setQuantity('1');
       setUnit('KG');
       setNote('');
       setSaveToList(true);
@@ -97,13 +98,15 @@ export function OrderLineSheet({
     setVegetable(v.name);
     setMalayalamName(v.malayalamName ?? '');
     setUnit(v.defaultUnit);
-    setQuantity(v.defaultQty);
+    setQuantity(String(v.defaultQty));
   };
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (!vegTrim) return;
-    const safeQty = Number.isFinite(quantity) && quantity > 0 ? Number(quantity.toFixed(2)) : 1;
+    const parsedQty = Number(quantity);
+    if (!Number.isFinite(parsedQty) || parsedQty <= 0) return;
+    const safeQty = Number(parsedQty.toFixed(2));
     onSave(
       {
         id: editingLine?.id,
@@ -151,7 +154,7 @@ export function OrderLineSheet({
             <div>
               <span className="block text-sm font-medium text-[#142319] mb-1.5">Shop</span>
               <div className="grid grid-cols-4 gap-1.5">
-                {SHOPS.map((s) => (
+                {shops.map((s) => (
                   <button
                     key={s}
                     type="button"
@@ -221,7 +224,13 @@ export function OrderLineSheet({
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => setQuantity((q) => Math.max(step, Number((q - step).toFixed(2))))}
+                    onClick={() =>
+                      setQuantity((q) => {
+                        const curr = Number(q);
+                        const base = Number.isFinite(curr) && curr > 0 ? curr : step;
+                        return String(Math.max(step, Number((base - step).toFixed(2))));
+                      })
+                    }
                     aria-label="Decrease quantity"
                     className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg border border-[#BCCDBD] bg-[#F4F8F4] text-[#142319] hover:bg-[#EAF2EC]"
                   >
@@ -232,14 +241,21 @@ export function OrderLineSheet({
                     type="number"
                     min="0.1"
                     step="any"
+                    inputMode="decimal"
                     required
                     value={quantity}
-                    onChange={(e) => setQuantity(Number(e.target.value))}
+                    onChange={(e) => setQuantity(e.target.value)}
                     className="min-h-[44px] w-full rounded-lg border border-[#BCCDBD] bg-white px-2 text-center font-mono text-sm font-semibold tabular-nums text-[#142319] focus:border-[#1B6B3A] focus:outline-none focus:ring-2 focus:ring-[#1B6B3A]/20"
                   />
                   <button
                     type="button"
-                    onClick={() => setQuantity((q) => Number((q + step).toFixed(2)))}
+                    onClick={() =>
+                      setQuantity((q) => {
+                        const curr = Number(q);
+                        const base = Number.isFinite(curr) && curr >= 0 ? curr : 0;
+                        return String(Number((base + step).toFixed(2)));
+                      })
+                    }
                     aria-label="Increase quantity"
                     className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg border border-[#BCCDBD] bg-[#F4F8F4] text-[#142319] hover:bg-[#EAF2EC]"
                   >

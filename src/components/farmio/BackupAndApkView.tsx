@@ -3,9 +3,14 @@ import { ChangeEvent, useEffect, useState } from 'react';
 import { FarmioStore } from '../../types/farmio';
 import { formatHistoryDate } from '../../utils/date';
 import { buildConsolidatedMatrix } from '../../utils/farmioMatrix';
-import { downloadFarmioBackup, getFarmioStorageBytes } from '../../utils/farmioStorage';
+import {
+  downloadFarmioBackup,
+  getFarmioStorageBytes,
+  validateAndNormalizeBackup,
+} from '../../utils/farmioStorage';
 
 interface BackupAndApkViewProps {
+  shops: readonly string[];
   store: FarmioStore;
   onOpenDate: (date: string) => void;
   onImportBackup: (imported: FarmioStore) => void;
@@ -13,6 +18,7 @@ interface BackupAndApkViewProps {
 }
 
 export function BackupAndApkView({
+  shops,
   store,
   onOpenDate,
   onImportBackup,
@@ -31,7 +37,13 @@ export function BackupAndApkView({
   const storageKb = Math.round(getFarmioStorageBytes() / 1024);
 
   const historyDays = Object.values(store.days)
-    .filter((d) => d.lines.length > 0 || d.photos.length > 0)
+    .filter(
+      (d) =>
+        d &&
+        typeof d === 'object' &&
+        ((Array.isArray(d.lines) && d.lines.length > 0) ||
+          (Array.isArray(d.photos) && d.photos.length > 0))
+    )
     .sort((a, b) => b.date.localeCompare(a.date));
 
   const handleDownload = () => {
@@ -45,17 +57,14 @@ export function BackupAndApkView({
     const reader = new FileReader();
     reader.onload = () => {
       try {
-        const parsed = JSON.parse(String(reader.result)) as Partial<FarmioStore>;
-        if (!parsed || typeof parsed !== 'object' || !parsed.days || !Array.isArray(parsed.vegetables)) {
-          throw new Error('Invalid FARMIO backup JSON file.');
-        }
-        onImportBackup({
-          version: 2,
-          days: parsed.days,
-          vegetables: parsed.vegetables,
-          lastBackupAt: Date.now(),
+        const parsed: unknown = JSON.parse(String(reader.result));
+        const restored = validateAndNormalizeBackup(parsed);
+        onImportBackup(restored);
+        const dayCount = Object.keys(restored.days).length;
+        setImportNotice({
+          ok: true,
+          text: `Backup restored (${dayCount} day${dayCount === 1 ? '' : 's'}, ${restored.vegetables.length} items).`,
         });
-        setImportNotice({ ok: true, text: 'Backup restored successfully.' });
       } catch (err) {
         setImportNotice({
           ok: false,
@@ -157,7 +166,7 @@ export function BackupAndApkView({
         </h2>
         <div className="rounded-2xl border border-[#D7E3D9] bg-white divide-y divide-[#EAF2EC] overflow-hidden">
           {historyDays.map((day) => {
-            const m = buildConsolidatedMatrix(day);
+            const m = buildConsolidatedMatrix(day, shops);
             return (
               <button
                 key={day.date}
@@ -170,7 +179,7 @@ export function BackupAndApkView({
                     {formatHistoryDate(day.date)}
                   </p>
                   <p className="text-xs text-[#4B5E50] tabular-nums">
-                    {m.activeShops}/8 shops · {m.totalLines} lines · {day.photos.length} photos
+                    {m.activeShops}/{shops.length} shops · {m.totalLines} lines · {day.photos.length} photos
                   </p>
                 </div>
                 <ChevronRight className="h-4 w-4 text-[#6E8273] shrink-0" aria-hidden="true" />

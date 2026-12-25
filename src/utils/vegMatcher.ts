@@ -1,5 +1,3 @@
-import { VegetableItem } from '../types/farmio';
-
 /**
  * Built-in alias groups covering English abbreviations, common typos,
  * Manglish transliterations, and Malayalam script variations used in Kerala markets.

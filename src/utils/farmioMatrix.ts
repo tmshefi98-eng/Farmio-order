@@ -21,36 +21,39 @@ export interface ConsolidatedMatrix {
   activeShops: number;
 }
 
-function emptyShopRecord(): Record<ShopName, number> {
-  return {
-    Alavikuty: 0,
-    AKR: 0,
-    New: 0,
-    Madeena: 0,
-    GPAS: 0,
-    Rotty: 0,
-    Bonza: 0,
-    Retails: 0,
-  };
+function emptyShopRecord(shops: readonly string[] = SHOPS): Record<ShopName, number> {
+  const rec: Record<ShopName, number> = {};
+  for (const s of shops) {
+    rec[s] = 0;
+  }
+  return rec;
 }
 
 /**
- * Consolidates all 8 shops' confirmed orders (both manual and OCR-confirmed)
+ * Consolidates all customers' orders (both manual and OCR-confirmed)
  * into a daily matrix. Quantities are grouped by (vegetable, unit) so Box, KG,
  * and PCS values are NEVER mixed together.
  */
-export function buildConsolidatedMatrix(day: DayRecord): ConsolidatedMatrix {
+export function buildConsolidatedMatrix(
+  day: DayRecord,
+  shops: readonly string[] = SHOPS
+): ConsolidatedMatrix {
+  const shopList = shops.length > 0 ? shops : SHOPS;
+  const shopSet = new Set<string>(shopList);
   const rowMap = new Map<string, MatrixRow>();
-  const shopLineCounts = emptyShopRecord();
+  const shopLineCounts = emptyShopRecord(shopList);
   const unitTotals: Record<OrderUnit, { byShop: Record<ShopName, number>; grand: number }> = {
-    Box: { byShop: emptyShopRecord(), grand: 0 },
-    KG: { byShop: emptyShopRecord(), grand: 0 },
-    PCS: { byShop: emptyShopRecord(), grand: 0 },
+    Box: { byShop: emptyShopRecord(shopList), grand: 0 },
+    KG: { byShop: emptyShopRecord(shopList), grand: 0 },
+    PCS: { byShop: emptyShopRecord(shopList), grand: 0 },
   };
   let manualLines = 0;
   let ocrLines = 0;
 
-  for (const line of day.lines) {
+  const lines = Array.isArray(day?.lines) ? day.lines : [];
+  for (const line of lines) {
+    if (!line || typeof line !== 'object' || typeof line.vegetable !== 'string') continue;
+    if (!shopSet.has(line.shop) || !ORDER_UNITS.includes(line.unit)) continue;
     const cleanName = line.vegetable.trim();
     if (!cleanName) continue;
     const qty = Number(line.quantity) || 0;
@@ -67,7 +70,7 @@ export function buildConsolidatedMatrix(day: DayRecord): ConsolidatedMatrix {
         vegetable: cleanName,
         malayalamName: line.malayalamName,
         unit: line.unit,
-        quantities: emptyShopRecord(),
+        quantities: emptyShopRecord(shopList),
         manualLines: 0,
         ocrLines: 0,
         total: 0,
@@ -97,7 +100,7 @@ export function buildConsolidatedMatrix(day: DayRecord): ConsolidatedMatrix {
     return unitRank[a.unit] - unitRank[b.unit];
   });
 
-  const activeShops = SHOPS.filter((s) => shopLineCounts[s] > 0).length;
+  const activeShops = shopList.filter((s) => shopLineCounts[s] > 0).length;
 
   return {
     rows,
@@ -116,17 +119,24 @@ export function formatQtyNumber(value: number): string {
   return value.toFixed(2).replace(/\.?0+$/, '');
 }
 
-export function formatConsolidatedWhatsApp(day: DayRecord, matrix: ConsolidatedMatrix): string {
+export function formatConsolidatedWhatsApp(
+  day: DayRecord,
+  matrix: ConsolidatedMatrix,
+  shops: readonly string[] = SHOPS
+): string {
+  const shopList = shops.length > 0 ? shops : SHOPS;
   const lines: string[] = [];
   lines.push(`*FARMIO ORDER — ${day.date}*`);
   if (day.dayNote?.trim()) lines.push(`Dispatch note: ${day.dayNote.trim()}`);
-  lines.push(`Orders: ${matrix.manualLines} manual, ${matrix.ocrLines} OCR · ${matrix.activeShops}/${SHOPS.length} shops`);
+  lines.push(
+    `Orders: ${matrix.manualLines} manual, ${matrix.ocrLines} OCR · ${matrix.activeShops}/${shopList.length} shops`
+  );
   lines.push('');
 
   for (const row of matrix.rows) {
-    const shopParts = SHOPS.filter((s) => row.quantities[s] > 0).map(
-      (s) => `${s}:${formatQtyNumber(row.quantities[s])}`
-    );
+    const shopParts = shopList
+      .filter((s) => (row.quantities[s] ?? 0) > 0)
+      .map((s) => `${s}:${formatQtyNumber(row.quantities[s])}`);
     const ml = row.malayalamName ? ` (${row.malayalamName})` : '';
     lines.push(
       `• ${row.vegetable}${ml} — *${formatQtyNumber(row.total)} ${row.unit}*  [${shopParts.join(', ')}]`

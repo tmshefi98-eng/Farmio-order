@@ -9,13 +9,12 @@ import {
   Sheet,
   Trash2,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AppTab,
   DayRecord,
   ORDER_UNITS,
   OrderLine,
-  SHOPS,
   ShopName,
   UNIT_STEPS,
 } from '../../types/farmio';
@@ -26,10 +25,12 @@ import {
   formatQtyNumber,
   formatShopWhatsApp,
 } from '../../utils/farmioMatrix';
+import { isUnfinishedOrderLine } from '../../utils/farmioShops';
 import { DateScroller } from '../DateScroller';
 import { ShopStrip } from './ShopStrip';
 
 interface OrdersViewProps {
+  shops: readonly string[];
   selectedDate: string;
   day: DayRecord;
   days: Record<string, DayRecord>;
@@ -38,6 +39,8 @@ interface OrdersViewProps {
   onSelectDate: (date: string) => void;
   onSelectShop: (shop: 'ALL' | ShopName) => void;
   onOpenAdd: (shop?: ShopName) => void;
+  onAddCustomer: () => void;
+  onClearOrder: (shop: ShopName) => void;
   onEditLine: (line: OrderLine) => void;
   onAdjustQty: (id: string, delta: number) => void;
   onDeleteLine: (id: string) => void;
@@ -47,6 +50,7 @@ interface OrdersViewProps {
 }
 
 export function OrdersView({
+  shops,
   selectedDate,
   day,
   days,
@@ -55,6 +59,8 @@ export function OrdersView({
   onSelectDate,
   onSelectShop,
   onOpenAdd,
+  onAddCustomer,
+  onClearOrder,
   onEditLine,
   onAdjustQty,
   onDeleteLine,
@@ -64,6 +70,20 @@ export function OrdersView({
 }: OrdersViewProps) {
   const [search, setSearch] = useState('');
   const [copied, setCopied] = useState(false);
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
+
+  useEffect(() => {
+    setClearConfirmOpen(false);
+  }, [selectedShop, selectedDate]);
+
+  useEffect(() => {
+    if (!clearConfirmOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setClearConfirmOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [clearConfirmOpen]);
 
   // Adapt day map to DateScroller shape
   const scrollerOrders = useMemo(() => {
@@ -91,17 +111,34 @@ export function OrdersView({
       })
       .sort((a, b) => {
         if (selectedShop === 'ALL') {
-          const shopCmp = SHOPS.indexOf(a.shop) - SHOPS.indexOf(b.shop);
+          const shopCmp = shops.indexOf(a.shop) - shops.indexOf(b.shop);
           if (shopCmp !== 0) return shopCmp;
         }
         return a.vegetable.localeCompare(b.vegetable);
       });
-  }, [day.lines, selectedShop, search]);
+  }, [day.lines, selectedShop, search, shops]);
+
+  const selectedUnfinishedCount = useMemo(() => {
+    if (selectedShop === 'ALL') return 0;
+    return day.lines.filter((l) => l.shop === selectedShop && isUnfinishedOrderLine(l)).length;
+  }, [day.lines, selectedShop]);
+
+  const handleClearClick = () => {
+    if (selectedShop === 'ALL') {
+      onCopySuccess('Select a customer first to clear their unfinished order.');
+      return;
+    }
+    if (selectedUnfinishedCount === 0) {
+      onCopySuccess(`No unfinished order to clear for ${selectedShop}.`);
+      return;
+    }
+    setClearConfirmOpen(true);
+  };
 
   const handleCopyWhatsApp = async () => {
     const text =
       selectedShop === 'ALL'
-        ? formatConsolidatedWhatsApp(day, matrix)
+        ? formatConsolidatedWhatsApp(day, matrix, shops)
         : formatShopWhatsApp(day, selectedShop);
     try {
       await navigator.clipboard.writeText(text);
@@ -114,7 +151,11 @@ export function OrdersView({
       document.body.removeChild(area);
     }
     setCopied(true);
-    onCopySuccess(selectedShop === 'ALL' ? 'Copied 8-shop summary' : `Copied ${selectedShop} order`);
+    onCopySuccess(
+      selectedShop === 'ALL'
+        ? `Copied ${shops.length}-shop summary`
+        : `Copied ${selectedShop} order`
+    );
     setTimeout(() => setCopied(false), 1600);
   };
 
@@ -122,12 +163,20 @@ export function OrdersView({
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <p className="text-xs font-medium text-[#4B5E50]">8-shop daily dispatch</p>
+          <p className="text-xs font-medium text-[#4B5E50]">{shops.length}-shop daily dispatch</p>
           <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-[#142319]">
             {formatFriendlyDate(selectedDate)}
           </h1>
         </div>
         <div className="flex flex-wrap items-center gap-2 no-print">
+          <button
+            type="button"
+            onClick={handleClearClick}
+            className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-[#B4322B]/35 bg-white px-3.5 text-sm font-semibold text-[#B4322B] transition-colors hover:bg-[#FBECEB] whitespace-nowrap"
+          >
+            <Trash2 className="h-4 w-4" aria-hidden="true" />
+            <span>Clear Order</span>
+          </button>
           <button
             type="button"
             onClick={() => onNavigateTab('ocr')}
@@ -158,7 +207,7 @@ export function OrdersView({
         <div className="rounded-2xl border border-[#D7E3D9] bg-white p-4">
           <p className="text-xs text-[#4B5E50]">Active shops</p>
           <p className="mt-1 font-display text-2xl font-bold tabular-nums text-[#142319]">
-            {matrix.activeShops} / {SHOPS.length}
+            {matrix.activeShops} / {shops.length}
           </p>
         </div>
         {ORDER_UNITS.map((unit) => (
@@ -173,12 +222,14 @@ export function OrdersView({
         ))}
       </div>
 
-      {/* 8-shop selector */}
+      {/* Customer selector with Add New Customer */}
       <ShopStrip
+        shops={shops}
         selected={selectedShop}
         shopCounts={matrix.shopLineCounts}
         totalLines={matrix.totalLines}
         onSelect={onSelectShop}
+        onAddCustomer={onAddCustomer}
       />
 
       {/* Day note & filter bar */}
@@ -334,6 +385,60 @@ export function OrdersView({
               </div>
             );
           })}
+        </div>
+      )}
+
+      {clearConfirmOpen && selectedShop !== 'ALL' && (
+        <div
+          className="fixed inset-0 z-50 flex items-end md:items-center justify-center bg-[#142319]/45 backdrop-blur-[2px] animate-fade-in"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="clear-order-title"
+          onClick={() => setClearConfirmOpen(false)}
+        >
+          <div
+            className="w-full md:max-w-md rounded-t-3xl md:rounded-2xl bg-white shadow-xl animate-sheet-up p-5 space-y-4 pb-safe"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div
+              className="mx-auto -mt-2 h-1 w-10 rounded-full bg-[#BCCDBD] md:hidden"
+              aria-hidden="true"
+            />
+            <div>
+              <h2
+                id="clear-order-title"
+                className="font-display text-lg font-bold text-[#142319]"
+              >
+                Are you sure you want to clear this order?
+              </h2>
+              <p className="mt-1.5 text-sm text-[#4B5E50]">
+                This will clear {selectedUnfinishedCount} unfinished item
+                {selectedUnfinishedCount === 1 ? '' : 's'} for{' '}
+                <strong className="text-[#142319]">{selectedShop}</strong> on {selectedDate}.
+                Confirmed orders, previous order history, and other customers’ orders will not be
+                affected.
+              </p>
+            </div>
+            <div className="flex items-center gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setClearConfirmOpen(false)}
+                className="min-h-[46px] flex-1 rounded-lg border border-[#BCCDBD] bg-white px-4 text-sm font-medium text-[#142319] hover:bg-[#EAF2EC]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onClearOrder(selectedShop);
+                  setClearConfirmOpen(false);
+                }}
+                className="min-h-[46px] flex-1 rounded-lg bg-[#B4322B] px-4 text-sm font-semibold text-white hover:bg-[#962822]"
+              >
+                Clear Order
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

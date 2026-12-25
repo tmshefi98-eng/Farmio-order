@@ -33,7 +33,7 @@ export function DateScroller({ selectedDate, orders, onSelectDate }: DateScrolle
         {stripKeys.map((key) => {
           const isSelected = key === selectedDate;
           const isToday = key === today;
-          const itemCount = orders[key]?.items.length ?? 0;
+          const itemCount = orders[key]?.items?.length ?? 0;
           return (
             <button
               key={key}

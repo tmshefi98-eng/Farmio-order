@@ -9,7 +9,7 @@ import {
   ScanText,
   Trash2,
 } from 'lucide-react';
-import { ChangeEvent, useEffect, useMemo, useState } from 'react';
+import { ChangeEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AttachedPhoto,
   DayRecord,
@@ -18,18 +18,22 @@ import {
   OrderUnit,
   PHOTO_SOURCE_LABELS,
   PhotoSource,
-  SHOPS,
   ShopName,
   VegetableItem,
 } from '../../types/farmio';
 import { formatTimeShort } from '../../utils/date';
 import { createId } from '../../utils/format';
-import { compressImageFile } from '../../utils/image';
+import {
+  compressImageForDualUse,
+  computeImageFingerprint,
+  estimateDataUrlBytes,
+} from '../../utils/image';
 import { matchVegetableToCatalog } from '../../utils/vegMatcher';
 
 interface OcrScanViewProps {
   selectedDate: string;
   day: DayRecord;
+  shops: readonly string[];
   defaultShop: ShopName;
   vegetables: VegetableItem[];
   onAddPhoto: (photo: Omit<AttachedPhoto, 'id' | 'createdAt'>) => AttachedPhoto;
@@ -59,6 +63,95 @@ interface OcrApiItem {
   reviewReason?: string;
 }
 
+interface OcrServerMetrics {
+  model?: string;
+  aiMs?: number;
+  serverMs?: number;
+  imageBytes?: number;
+  cached?: boolean;
+  deduplicated?: boolean;
+}
+
+interface OcrTimingMetrics {
+  prepMs: number;
+  uploadMs: number;
+  aiMs: number;
+  serverMs: number;
+  totalMs: number;
+  imageBytes: number;
+  model?: string;
+  cached: boolean;
+  deduplicated: boolean;
+}
+
+interface CachedOcrPayload {
+  items: OcrApiItem[];
+  detectedLanguage: 'ml' | 'en' | 'mixed';
+  rawText: string;
+  model?: string;
+  imageBytes: number;
+}
+
+const CLIENT_OCR_TIMEOUT_MS = 25_000;
+
+function formatDuration(ms: number): string {
+  const safe = Math.max(0, Math.round(ms));
+  if (safe < 1000) return `${safe}ms`;
+  return `${(safe / 1000).toFixed(1)}s`;
+}
+
+function formatKb(bytes: number): string {
+  const kb = Math.max(1, Math.round(bytes / 1024));
+  return `${kb} KB`;
+}
+
+function buildDraftItems(
+  apiItems: OcrApiItem[],
+  vegetables: VegetableItem[],
+  rematchCatalog: boolean
+): OcrDraftItem[] {
+  return apiItems.map((item: OcrApiItem) => {
+    const rawVeg = String(item.vegetable ?? '').trim();
+    const rawMl = item.malayalamName ? String(item.malayalamName) : undefined;
+    const match = rematchCatalog
+      ? matchVegetableToCatalog(rawVeg || item.originalText || '', rawMl, vegetables)
+      : null;
+
+    const finalVeg = match?.matched ? match.matched.name : rawVeg;
+    const finalMl = match?.matched?.malayalamName || rawMl;
+    const matchedFromCatalog = rematchCatalog
+      ? Boolean(match?.matched)
+      : Boolean(item.matchedFromCatalog);
+    const matchType = rematchCatalog ? (match?.matchType ?? 'none') : (item.matchType ?? 'none');
+
+    const parsedQty =
+      typeof item.quantity === 'number' && Number.isFinite(item.quantity) && item.quantity > 0
+        ? Number(item.quantity.toFixed(2))
+        : null;
+    const parsedUnit = item.unit && ORDER_UNITS.includes(item.unit) ? item.unit : null;
+    const nameUnclear = Boolean(item.nameUnclear) || !finalVeg;
+    const quantityUnclear = Boolean(item.quantityUnclear) || parsedQty === null;
+    const unitUnclear = Boolean(item.unitUnclear) || parsedUnit === null;
+    return {
+      id: createId('ocr'),
+      selected: true,
+      vegetable: finalVeg,
+      malayalamName: finalMl,
+      quantity: parsedQty,
+      unit: parsedUnit,
+      confidence: item.confidence ?? 'medium',
+      originalText: item.originalText,
+      matchedFromCatalog,
+      matchType,
+      nameUnclear,
+      quantityUnclear,
+      unitUnclear,
+      needsReview: Boolean(item.needsReview) || nameUnclear || quantityUnclear || unitUnclear,
+      reviewReason: item.reviewReason,
+    };
+  });
+}
+
 function isRowComplete(row: OcrDraftItem): boolean {
   return (
     row.vegetable.trim().length > 0 &&
@@ -73,6 +166,7 @@ function isRowComplete(row: OcrDraftItem): boolean {
 export function OcrScanView({
   selectedDate,
   day,
+  shops,
   defaultShop,
   vegetables,
   onAddPhoto,
@@ -89,12 +183,21 @@ export function OcrScanView({
   const [error, setError] = useState('');
   const [addNewToCatalog, setAddNewToCatalog] = useState(true);
   const [ocrConfigured, setOcrConfigured] = useState<boolean | null>(null);
+  const [timingByPhoto, setTimingByPhoto] = useState<Record<string, OcrTimingMetrics>>({});
+
+  const inFlightRef = useRef<Set<string>>(new Set());
+  const clientCacheRef = useRef<Map<string, CachedOcrPayload>>(new Map());
+  const photoHashRef = useRef<Map<string, string>>(new Map());
+  const activeAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     fetch('/api/health')
       .then((r) => r.json())
       .then((d) => setOcrConfigured(Boolean(d?.ocrConfigured)))
       .catch(() => setOcrConfigured(null));
+    return () => {
+      activeAbortRef.current?.abort();
+    };
   }, []);
 
   const activePhoto = day.photos.find((p) => p.id === activePhotoId) ?? null;
@@ -105,83 +208,193 @@ export function OcrScanView({
     [vegetables]
   );
 
-  const runOcrForPhoto = async (photo: AttachedPhoto, ocrImageDataUrl?: string) => {
-    setActivePhotoId(photo.id);
-    setTargetShop(photo.shop);
-    setError('');
-    setBusy(true);
-    setDraftItems([]);
-    setRawText('');
-    setDetectedLang(null);
-    onUpdatePhoto(photo.id, { ocrStatus: 'processing', ocrError: undefined });
+  const activeTiming = activePhoto ? timingByPhoto[activePhoto.id] ?? null : null;
+
+  const runOcrForPhoto = async (
+    photo: AttachedPhoto,
+    ocrImageDataUrl?: string,
+    prepMs = 0,
+    precomputedHash?: string
+  ) => {
+    if (inFlightRef.current.has(photo.id)) return;
+    inFlightRef.current.add(photo.id);
+
+    const imageToSend = ocrImageDataUrl || photo.dataUrl;
+    let imageHash = '';
+    let acquiredHashLock = false;
 
     try {
-      const response = await fetch('/api/ocr', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          imageBase64: ocrImageDataUrl || photo.dataUrl,
-          shopName: photo.shop,
-          knownVegetables: vegetables.map((v) => ({
-            id: v.id,
-            name: v.name,
-            malayalamName: v.malayalamName,
-            defaultUnit: v.defaultUnit,
-          })),
-        }),
-      });
-      const data = await response.json();
+      imageHash =
+        precomputedHash ||
+        photoHashRef.current.get(photo.id) ||
+        (await computeImageFingerprint(imageToSend));
+
+      if (inFlightRef.current.has(imageHash)) return;
+      photoHashRef.current.set(photo.id, imageHash);
+
+      setActivePhotoId(photo.id);
+      setTargetShop(photo.shop);
+      setError('');
+
+      // Reuse already-scanned result immediately without sending a duplicate API call.
+      const cached = clientCacheRef.current.get(imageHash);
+      if (cached) {
+        const items = buildDraftItems(cached.items, vegetables, true);
+        setDraftItems(items);
+        setRawText(cached.rawText);
+        setDetectedLang(cached.detectedLanguage);
+        setTimingByPhoto((prev) => ({
+          ...prev,
+          [photo.id]: {
+            prepMs,
+            uploadMs: 0,
+            aiMs: 0,
+            serverMs: 0,
+            totalMs: prepMs,
+            imageBytes: cached.imageBytes,
+            model: cached.model,
+            cached: true,
+            deduplicated: false,
+          },
+        }));
+        onUpdatePhoto(photo.id, {
+          ocrStatus: 'reviewed',
+          ocrLanguage: cached.detectedLanguage,
+          ocrRawText: cached.rawText,
+          ocrError: undefined,
+        });
+        return;
+      }
+
+      inFlightRef.current.add(imageHash);
+      acquiredHashLock = true;
+      setBusy(true);
+      setDraftItems([]);
+      setRawText('');
+      setDetectedLang(null);
+      onUpdatePhoto(photo.id, { ocrStatus: 'processing', ocrError: undefined });
+
+      const controller = new AbortController();
+      activeAbortRef.current = controller;
+      let timedOut = false;
+      const timeoutId = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, CLIENT_OCR_TIMEOUT_MS);
+
+      const tFetchStart = performance.now();
+      let response: Response;
+      let rawBody: string;
+      try {
+        response = await fetch('/api/ocr', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            imageBase64: imageToSend,
+            shopName: photo.shop,
+            imageHash,
+            knownVegetables: vegetables.map((v) => ({
+              id: v.id,
+              name: v.name,
+              malayalamName: v.malayalamName,
+              defaultUnit: v.defaultUnit,
+            })),
+          }),
+        });
+        rawBody = await response.text();
+      } catch (fetchErr) {
+        if (timedOut) {
+          throw new Error(
+            'OCR timed out after 25 seconds. Check your internet signal and retry with a clearer photo.'
+          );
+        }
+        if (fetchErr instanceof Error && fetchErr.name === 'AbortError') {
+          throw new Error('OCR scan was cancelled. Tap Run OCR to try again.');
+        }
+        throw new Error(
+          'Network error while uploading the order photo. Check your connection and try again.'
+        );
+      } finally {
+        window.clearTimeout(timeoutId);
+        if (activeAbortRef.current === controller) activeAbortRef.current = null;
+      }
+
+      const roundTripMs = Math.round(performance.now() - tFetchStart);
+
+      let data: {
+        error?: string;
+        items?: OcrApiItem[];
+        detectedLanguage?: string;
+        rawText?: string;
+        metrics?: OcrServerMetrics;
+      } = {};
+      if (rawBody) {
+        try {
+          data = JSON.parse(rawBody);
+        } catch {
+          throw new Error(
+            response.ok
+              ? 'OCR returned an unreadable response. Please retry.'
+              : `OCR server returned HTTP ${response.status}. Please retry in a moment.`
+          );
+        }
+      }
       if (!response.ok) {
         const message = typeof data?.error === 'string' ? data.error : 'Handwriting OCR failed.';
         throw new Error(message);
       }
 
-      const items: OcrDraftItem[] = Array.isArray(data?.items)
-        ? data.items.map((item: OcrApiItem) => {
-            const parsedQty =
-              typeof item.quantity === 'number' && Number.isFinite(item.quantity) && item.quantity > 0
-                ? Number(item.quantity.toFixed(2))
-                : null;
-            const parsedUnit =
-              item.unit && ORDER_UNITS.includes(item.unit) ? item.unit : null;
-            const nameUnclear = Boolean(item.nameUnclear) || !String(item.vegetable ?? '').trim();
-            const quantityUnclear = Boolean(item.quantityUnclear) || parsedQty === null;
-            const unitUnclear = Boolean(item.unitUnclear) || parsedUnit === null;
-            return {
-              id: createId('ocr'),
-              selected: true,
-              vegetable: String(item.vegetable ?? '').trim(),
-              malayalamName: item.malayalamName ? String(item.malayalamName) : undefined,
-              quantity: parsedQty,
-              unit: parsedUnit,
-              confidence: item.confidence ?? 'medium',
-              originalText: item.originalText,
-              matchedFromCatalog: Boolean(item.matchedFromCatalog),
-              matchType: item.matchType ?? 'none',
-              nameUnclear,
-              quantityUnclear,
-              unitUnclear,
-              needsReview:
-                Boolean(item.needsReview) || nameUnclear || quantityUnclear || unitUnclear,
-              reviewReason: item.reviewReason,
-            };
-          })
-        : [];
+      const apiItems = Array.isArray(data?.items) ? data.items : [];
+      const items = buildDraftItems(apiItems, vegetables, false);
 
-      const lang =
+      const lang: 'ml' | 'en' | 'mixed' =
         data?.detectedLanguage === 'ml' ||
         data?.detectedLanguage === 'en' ||
         data?.detectedLanguage === 'mixed'
           ? data.detectedLanguage
           : 'mixed';
+      const extractedRawText = typeof data?.rawText === 'string' ? data.rawText : '';
+
+      const serverMetrics = data?.metrics;
+      const serverMs = typeof serverMetrics?.serverMs === 'number' ? serverMetrics.serverMs : 0;
+      const aiMs = typeof serverMetrics?.aiMs === 'number' ? serverMetrics.aiMs : 0;
+      const uploadMs = serverMs > 0 ? Math.max(0, roundTripMs - serverMs) : roundTripMs;
+      const imageBytes =
+        typeof serverMetrics?.imageBytes === 'number' && serverMetrics.imageBytes > 0
+          ? serverMetrics.imageBytes
+          : estimateDataUrlBytes(imageToSend);
+
+      clientCacheRef.current.set(imageHash, {
+        items: apiItems,
+        detectedLanguage: lang,
+        rawText: extractedRawText,
+        model: serverMetrics?.model,
+        imageBytes,
+      });
+
+      setTimingByPhoto((prev) => ({
+        ...prev,
+        [photo.id]: {
+          prepMs,
+          uploadMs,
+          aiMs,
+          serverMs,
+          totalMs: prepMs + roundTripMs,
+          imageBytes,
+          model: serverMetrics?.model,
+          cached: Boolean(serverMetrics?.cached),
+          deduplicated: Boolean(serverMetrics?.deduplicated),
+        },
+      }));
 
       setDraftItems(items);
-      setRawText(typeof data?.rawText === 'string' ? data.rawText : '');
+      setRawText(extractedRawText);
       setDetectedLang(lang);
       onUpdatePhoto(photo.id, {
         ocrStatus: 'reviewed',
         ocrLanguage: lang,
-        ocrRawText: typeof data?.rawText === 'string' ? data.rawText : '',
+        ocrRawText: extractedRawText,
         ocrError: undefined,
       });
     } catch (err) {
@@ -189,20 +402,33 @@ export function OcrScanView({
       setError(msg);
       onUpdatePhoto(photo.id, { ocrStatus: 'error', ocrError: msg });
     } finally {
-      setBusy(false);
+      inFlightRef.current.delete(photo.id);
+      if (acquiredHashLock && imageHash) {
+        inFlightRef.current.delete(imageHash);
+        setBusy(false);
+      }
     }
   };
 
   const handleAttach = async (e: ChangeEvent<HTMLInputElement>, source: PhotoSource) => {
     const file = e.target.files?.[0];
-    if (!file) return;
+    if (!file || busy) {
+      e.target.value = '';
+      return;
+    }
     setError('');
     try {
-      // Save compact thumbnail in localStorage, send contrast-enhanced copy for OCR
-      const [storedDataUrl, ocrDataUrl] = await Promise.all([
-        compressImageFile(file, { maxDimension: 1000, quality: 0.72 }),
-        compressImageFile(file, { maxDimension: 1400, quality: 0.84, enhanceContrast: true }),
-      ]);
+      // Decode the photo once to keep peak memory usage low on Android phones
+      const { storedDataUrl, ocrDataUrl, prepMs } = await compressImageForDualUse(file);
+      const imageHash = await computeImageFingerprint(ocrDataUrl);
+
+      // Avoid attaching and re-scanning the exact same photo twice on the same day.
+      const existingDuplicate = day.photos.find((p) => photoHashRef.current.get(p.id) === imageHash);
+      if (existingDuplicate) {
+        await runOcrForPhoto(existingDuplicate, ocrDataUrl, prepMs, imageHash);
+        return;
+      }
+
       const created = onAddPhoto({
         shop: targetShop,
         dataUrl: storedDataUrl,
@@ -210,7 +436,8 @@ export function OcrScanView({
         fileName: file.name,
         ocrStatus: 'pending',
       });
-      await runOcrForPhoto(created, ocrDataUrl);
+      photoHashRef.current.set(created.id, imageHash);
+      await runOcrForPhoto(created, ocrDataUrl, prepMs, imageHash);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not read image file.');
     } finally {
@@ -351,7 +578,7 @@ export function OcrScanView({
             1. Select shop for this order photo
           </span>
           <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5">
-            {SHOPS.map((shop) => (
+            {shops.map((shop) => (
               <button
                 key={shop}
                 type="button"
@@ -459,6 +686,16 @@ export function OcrScanView({
                   </>
                 )}
               </p>
+              {activeTiming && !busy && (
+                <p
+                  data-testid="ocr-timing-summary"
+                  className="mt-0.5 font-mono text-[11px] text-[#4B5E50] tabular-nums"
+                >
+                  {activeTiming.cached
+                    ? `Cached · Total ${formatDuration(activeTiming.totalMs)} · AI 0ms · ${formatKb(activeTiming.imageBytes)} (no duplicate API call)`
+                    : `Total ${formatDuration(activeTiming.totalMs)} · Prep ${formatDuration(activeTiming.prepMs)} · Upload ${formatDuration(activeTiming.uploadMs)} · AI ${formatDuration(activeTiming.aiMs)} · ${formatKb(activeTiming.imageBytes)}${activeTiming.deduplicated ? ' · Deduplicated' : ''}`}
+                </p>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -468,7 +705,7 @@ export function OcrScanView({
                 onChange={(e) => setTargetShop(e.target.value as ShopName)}
                 className="min-h-[38px] rounded-lg border border-[#BCCDBD] bg-white px-2.5 text-xs font-semibold text-[#142319] focus:border-[#1B6B3A] focus:outline-none"
               >
-                {SHOPS.map((shop) => (
+                {shops.map((shop) => (
                   <option key={shop} value={shop}>
                     {shop}
                   </option>
@@ -769,8 +1006,9 @@ export function OcrScanView({
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
+                      disabled={busy}
                       onClick={() => runOcrForPhoto(photo)}
-                      className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-[#1B6B3A]/40 bg-[#E6F4EB] px-3 text-xs font-semibold text-[#14532D] hover:bg-[#d5ebd9]"
+                      className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-[#1B6B3A]/40 bg-[#E6F4EB] px-3 text-xs font-semibold text-[#14532D] hover:bg-[#d5ebd9] disabled:opacity-50"
                     >
                       <ScanText className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>{photo.ocrStatus === 'saved' ? 'Re-scan' : 'Run OCR'}</span>
