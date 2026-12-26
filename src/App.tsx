@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AddCustomerModal } from './components/farmio/AddCustomerModal';
 import { BackupAndApkView } from './components/farmio/BackupAndApkView';
+import {
+  DeleteCustomerConfirmModal,
+  ManageCustomersModal,
+  RenameCustomerModal,
+} from './components/farmio/CustomerManageModals';
 import { ExcelSheetView } from './components/farmio/ExcelSheetView';
 import { FarmioBottomNav } from './components/farmio/FarmioBottomNav';
 import { FarmioHeader } from './components/farmio/FarmioHeader';
@@ -28,8 +33,12 @@ import {
 import { buildConsolidatedMatrix } from './utils/farmioMatrix';
 import {
   clearCustomerUnfinishedLines,
+  deleteCustomCustomer,
   getAllShops,
+  isDefaultShop,
+  renameCustomCustomerInDays,
   validateNewCustomerName,
+  validateRenameCustomerName,
 } from './utils/farmioShops';
 import { ensureDayRecord, loadFarmioStore, saveFarmioStore } from './utils/farmioStorage';
 import { createId } from './utils/format';
@@ -41,6 +50,9 @@ export default function App() {
   const [selectedShop, setSelectedShop] = useState<'ALL' | ShopName>('ALL');
   const [sheetOpen, setSheetOpen] = useState(false);
   const [addCustomerOpen, setAddCustomerOpen] = useState(false);
+  const [manageCustomersOpen, setManageCustomersOpen] = useState(false);
+  const [renameCustomerTarget, setRenameCustomerTarget] = useState<string | null>(null);
+  const [deleteCustomerTarget, setDeleteCustomerTarget] = useState<string | null>(null);
   const [sheetDefaultShop, setSheetDefaultShop] = useState<ShopName>(SHOPS[0]);
   const [editingLine, setEditingLine] = useState<OrderLine | null>(null);
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
@@ -65,6 +77,9 @@ export default function App() {
       if (e.key === 'Escape') {
         setSheetOpen(false);
         setAddCustomerOpen(false);
+        setManageCustomersOpen(false);
+        setRenameCustomerTarget(null);
+        setDeleteCustomerTarget(null);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -270,6 +285,44 @@ export default function App() {
     return { ok: true };
   };
 
+  const handleRenameCustomer = (
+    currentName: string,
+    rawNewName: string
+  ): { ok: true } | { ok: false; error: string } => {
+    const check = validateRenameCustomerName(currentName, rawNewName, allShops, SHOPS);
+    if (!check.ok) return check;
+    setStore((prev) => {
+      const currentCustom = prev.customShops ?? [];
+      const nextCustom = currentCustom.map((s) => (s === currentName ? check.name : s));
+      return {
+        ...prev,
+        customShops: nextCustom,
+        days: renameCustomCustomerInDays(prev.days, currentName, check.name),
+      };
+    });
+    setSelectedShop((prev) => (prev === currentName ? check.name : prev));
+    setSheetDefaultShop((prev) => (prev === currentName ? check.name : prev));
+    showToast(`Renamed "${currentName}" to "${check.name}"`);
+    return { ok: true };
+  };
+
+  const handleDeleteCustomer = (targetName: string) => {
+    if (isDefaultShop(targetName, SHOPS)) {
+      showToast('Existing built-in customer names cannot be deleted.', true);
+      return;
+    }
+    setStore((prev) => {
+      const nextCustom = deleteCustomCustomer(prev.customShops, targetName, SHOPS);
+      return {
+        ...prev,
+        customShops: nextCustom.length > 0 ? nextCustom : undefined,
+      };
+    });
+    setSelectedShop((prev) => (prev === targetName ? 'ALL' : prev));
+    setSheetDefaultShop((prev) => (prev === targetName ? SHOPS[0] : prev));
+    showToast(`Deleted customer "${targetName}"`);
+  };
+
   const handleSetCellQuantity = (
     vegetable: string,
     malayalamName: string | undefined,
@@ -460,6 +513,7 @@ export default function App() {
         {activeTab === 'orders' && (
           <OrdersView
             shops={allShops}
+            customShops={store.customShops ?? []}
             selectedDate={selectedDate}
             day={currentDay}
             days={store.days}
@@ -469,6 +523,9 @@ export default function App() {
             onSelectShop={setSelectedShop}
             onOpenAdd={openAddSheet}
             onAddCustomer={() => setAddCustomerOpen(true)}
+            onRenameCustomer={(shop) => setRenameCustomerTarget(shop)}
+            onDeleteCustomer={(shop) => setDeleteCustomerTarget(shop)}
+            onManageCustomers={() => setManageCustomersOpen(true)}
             onClearOrder={handleClearCustomerOrder}
             onEditLine={(line) => {
               setEditingLine(line);
@@ -572,6 +629,28 @@ export default function App() {
         existingShops={allShops}
         onClose={() => setAddCustomerOpen(false)}
         onAddCustomer={handleAddCustomer}
+      />
+
+      <RenameCustomerModal
+        targetName={renameCustomerTarget}
+        existingShops={allShops}
+        onClose={() => setRenameCustomerTarget(null)}
+        onRename={handleRenameCustomer}
+      />
+
+      <DeleteCustomerConfirmModal
+        targetName={deleteCustomerTarget}
+        onClose={() => setDeleteCustomerTarget(null)}
+        onConfirmDelete={handleDeleteCustomer}
+      />
+
+      <ManageCustomersModal
+        open={manageCustomersOpen}
+        customShops={store.customShops ?? []}
+        onClose={() => setManageCustomersOpen(false)}
+        onAddCustomer={() => setAddCustomerOpen(true)}
+        onRequestRename={(shop) => setRenameCustomerTarget(shop)}
+        onRequestDelete={(shop) => setDeleteCustomerTarget(shop)}
       />
 
       {toast && (

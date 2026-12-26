@@ -102,3 +102,93 @@ export function clearCustomerUnfinishedLines<
   }
   return { nextLines, cleared };
 }
+
+export function isDefaultShop(
+  name: string,
+  defaultShops: readonly string[] = DEFAULT_SHOPS
+): boolean {
+  const key = normalizeCustomerName(name).toLowerCase();
+  return defaultShops.some((s) => s.toLowerCase() === key);
+}
+
+export function validateRenameCustomerName(
+  currentName: string,
+  rawNewName: string,
+  existingShops: readonly string[],
+  defaultShops: readonly string[] = DEFAULT_SHOPS
+): { ok: true; name: string } | { ok: false; error: string } {
+  if (isDefaultShop(currentName, defaultShops)) {
+    return { ok: false, error: 'Existing built-in customer names cannot be renamed.' };
+  }
+  const clean = normalizeCustomerName(rawNewName);
+  if (!clean) {
+    return { ok: false, error: 'Please enter a customer name.' };
+  }
+  if (clean.length > MAX_CUSTOMER_NAME_LENGTH) {
+    return {
+      ok: false,
+      error: `Customer name must be ${MAX_CUSTOMER_NAME_LENGTH} characters or fewer.`,
+    };
+  }
+  if (clean === currentName) {
+    return { ok: false, error: 'Enter a different customer name to rename.' };
+  }
+  const newKey = clean.toLowerCase();
+  const currentKey = normalizeCustomerName(currentName).toLowerCase();
+  const duplicate = existingShops.some((s) => {
+    const k = normalizeCustomerName(s).toLowerCase();
+    return k === newKey && k !== currentKey;
+  });
+  if (duplicate) {
+    return { ok: false, error: `"${clean}" already exists in the customer list.` };
+  }
+  return { ok: true, name: clean };
+}
+
+export function renameCustomCustomerInDays<
+  TDay extends {
+    lines: Array<{ shop: string }>;
+    photos: Array<{ shop: string }>;
+    updatedAt?: number;
+  },
+>(
+  days: Record<string, TDay>,
+  currentName: string,
+  newName: string
+): Record<string, TDay> {
+  const nextDays: Record<string, TDay> = {};
+  for (const [dateKey, day] of Object.entries(days)) {
+    let changed = false;
+    const nextLines = day.lines.map((line) => {
+      if (line.shop === currentName) {
+        changed = true;
+        return { ...line, shop: newName };
+      }
+      return line;
+    });
+    const nextPhotos = day.photos.map((photo) => {
+      if (photo.shop === currentName) {
+        changed = true;
+        return { ...photo, shop: newName };
+      }
+      return photo;
+    });
+    nextDays[dateKey] = changed
+      ? { ...day, lines: nextLines, photos: nextPhotos, updatedAt: Date.now() }
+      : day;
+  }
+  return nextDays;
+}
+
+export function deleteCustomCustomer(
+  customShops: readonly string[] | undefined,
+  targetName: string,
+  defaultShops: readonly string[] = DEFAULT_SHOPS
+): string[] {
+  const cleanCustom = sanitizeCustomShops(customShops, defaultShops);
+  if (isDefaultShop(targetName, defaultShops)) {
+    return cleanCustom;
+  }
+  return cleanCustom.filter((s) => s !== targetName);
+}
+

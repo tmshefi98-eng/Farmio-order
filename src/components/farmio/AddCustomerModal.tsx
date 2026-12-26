@@ -89,7 +89,7 @@ export function AddCustomerModal({
               htmlFor="new-customer-name"
               className="block text-sm font-medium text-[#142319] mb-1.5"
             >
-              Customer name
+              Customer / shop name
             </label>
             <input
               ref={inputRef}
@@ -114,7 +114,7 @@ export function AddCustomerModal({
               </p>
             ) : (
               <p className="mt-1.5 text-xs text-[#4B5E50]">
-                Saved permanently on this device. Existing customers and orders stay unchanged.
+                Saved permanently on this device for current and future orders.
               </p>
             )}
           </div>
@@ -131,7 +131,7 @@ export function AddCustomerModal({
               type="submit"
               className="min-h-[46px] flex-1 rounded-lg bg-[#1B6B3A] px-4 text-sm font-semibold text-white hover:bg-[#14532D]"
             >
-              Save Customer
+              Save
             </button>
           </div>
         </form>

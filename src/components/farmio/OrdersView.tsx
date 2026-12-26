@@ -31,6 +31,7 @@ import { ShopStrip } from './ShopStrip';
 
 interface OrdersViewProps {
   shops: readonly string[];
+  customShops?: readonly string[];
   selectedDate: string;
   day: DayRecord;
   days: Record<string, DayRecord>;
@@ -40,6 +41,9 @@ interface OrdersViewProps {
   onSelectShop: (shop: 'ALL' | ShopName) => void;
   onOpenAdd: (shop?: ShopName) => void;
   onAddCustomer: () => void;
+  onRenameCustomer?: (shop: string) => void;
+  onDeleteCustomer?: (shop: string) => void;
+  onManageCustomers?: () => void;
   onClearOrder: (shop: ShopName) => void;
   onEditLine: (line: OrderLine) => void;
   onAdjustQty: (id: string, delta: number) => void;
@@ -51,6 +55,7 @@ interface OrdersViewProps {
 
 export function OrdersView({
   shops,
+  customShops = [],
   selectedDate,
   day,
   days,
@@ -60,6 +65,9 @@ export function OrdersView({
   onSelectShop,
   onOpenAdd,
   onAddCustomer,
+  onRenameCustomer,
+  onDeleteCustomer,
+  onManageCustomers,
   onClearOrder,
   onEditLine,
   onAdjustQty,
@@ -222,14 +230,18 @@ export function OrdersView({
         ))}
       </div>
 
-      {/* Customer selector with Add New Customer */}
+      {/* Customer selector with + Add Customer, Rename, Delete */}
       <ShopStrip
         shops={shops}
+        customShops={customShops}
         selected={selectedShop}
         shopCounts={matrix.shopLineCounts}
         totalLines={matrix.totalLines}
         onSelect={onSelectShop}
         onAddCustomer={onAddCustomer}
+        onRenameCustomer={onRenameCustomer}
+        onDeleteCustomer={onDeleteCustomer}
+        onManageCustomers={onManageCustomers}
       />
 
       {/* Day note & filter bar */}
